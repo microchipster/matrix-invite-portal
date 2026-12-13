@@ -175,12 +175,13 @@ body {
   font-size: 16px;
   line-height: 1.5;
   min-height: 100vh;
+  min-height: 100dvh;
 }
 
 main {
   width: min(100% - 2rem, 42rem);
   margin: 0 auto;
-  padding: 2rem 0 4rem;
+  padding: 2rem 0 calc(4rem + env(safe-area-inset-bottom, 0px));
 }
 
 .admin main {
@@ -316,7 +317,7 @@ button,
   align-items: center;
   justify-content: center;
   gap: 0.4rem;
-  min-height: 2.6rem;
+  min-height: 2.75rem;
   margin-top: 1rem;
   padding: 0.65rem 1rem;
   border: 1px solid transparent;
