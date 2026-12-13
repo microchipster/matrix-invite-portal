@@ -16,7 +16,7 @@ The playbook's `requirements.yml` installs this role from:
 
 ```yaml
 - src: git+https://github.com/microchipster/matrix-invite-portal.git
-  version: main
+  version: v0.2.0
   name: matrix-invite-portal
 ```
 
@@ -31,9 +31,47 @@ ansible-galaxy role install git+https://github.com/microchipster/matrix-invite-p
 The role builds its Docker image from this repository by default.
 
 - `matrix_invite_portal_container_image_self_build: true`
-- `matrix_invite_portal_container_image_self_build_repo_version: main`
+- `matrix_invite_portal_container_image_self_build_repo_version: v0.2.0`
 
-If you need to pin the build to a tag, branch, or commit SHA, override `matrix_invite_portal_container_image_self_build_repo_version`.
+Pin both the Ansible role and the image build to the same tag or commit. The
+role default is intentionally `v0.2.0`, not `main`: a moving branch lets the
+playbook and the image disagree, and Ansible cannot tell that a reinstall is
+needed.
+
+## Admin UI
+
+The portal now has a server-rendered admin UI at `/admin`.
+
+- Sign in with the same admin token used by the JSON API. The token is posted to
+  `/admin/login` and exchanged for a 12-hour signed, `HttpOnly`,
+  `SameSite=Strict` cookie. The token itself is never placed in a cookie or URL.
+- Every mutation is a normal HTML form POST. The admin UI contains no JavaScript.
+- Actions: list invites and password resets, create with a note/TTL/use limit,
+  force-expire, revoke, rotate an invite, and create/expire/revoke a reset link.
+- Posted links are shown exactly once, on the response to the create/rotate
+  action. Invite and reset tokens are stored only as SHA-256 hashes, so the
+  original link cannot be recovered later. Rotate (invite) or create a new
+  reset link instead; this is deliberate and keeps a database leak from handing
+  out live capabilities.
+- The JSON API remains available with `Authorization: Bearer <admin token>`.
+
+## Colour scheme
+
+The portal ships one styled light theme and one styled dark theme. It does not
+guess from user agents.
+
+- `<meta name="color-scheme" content="light dark">` and `color-scheme` on `:root`
+  tell the browser the page supports both schemes. This also opts the page out
+  of Chrome/Android Auto Dark, which would otherwise repaint a light-only page.
+- `@media (prefers-color-scheme: dark)` switches the semantic CSS variables.
+  Safari, Firefox/LibreWolf (including its website-appearance override),
+  Android Chrome, Samsung Internet and in-app WebViews report the effective
+  choice here.
+- `prefers-contrast: more` and `forced-colors: active` use stronger borders or
+  system colours. `prefers-reduced-motion` removes animation.
+- No `darkreader-lock` is used. A complete native light/dark pair is the best
+  compatibility contract: Dark Reader can darken the light page when its user
+  asked for that, and can leave the dark page alone when it detects it.
 
 ## Key variables
 
@@ -50,5 +88,7 @@ Refer to `defaults/main.yml` for the full list of supported variables.
 
 - `tasks/` contains the Ansible install and uninstall logic.
 - `templates/` contains systemd and environment templates used by the playbook.
-- `src/` contains the Rust application for the invite portal.
-- `assets/` contains bundled UI assets used by the application.
+- `src/` contains the Rust application for the invite portal (`main.rs`,
+  `password_reset.rs`, `admin.rs`, `copy.rs`).
+- `assets/` contains bundled UI assets used by the application, including
+  `portal.css`.

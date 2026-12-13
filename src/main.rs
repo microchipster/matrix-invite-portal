@@ -7,8 +7,9 @@ use std::{
 };
 
 use axum::{
-    extract::{Form, Path as AxumPath, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    extract::{Form, Path as AxumPath, Query, Request, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -29,6 +30,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::{net::TcpListener, time::timeout};
 
+mod admin;
 mod copy;
 mod password_reset;
 
@@ -90,6 +92,7 @@ struct InviteRecord {
     created_at: i64,
     expires_at: i64,
     created_by: String,
+    note: Option<String>,
     use_limit: i64,
     use_count: i64,
     revoked_at: Option<i64>,
@@ -113,6 +116,12 @@ struct RedeemForm {
 struct InvitePageQuery {
     step: Option<String>,
     clear: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListInvitesQuery {
+    status: Option<String>,
+    limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,10 +174,46 @@ async fn main() -> anyhow::Result<()> {
             "/reset/{token}",
             get(password_reset::show_password_reset).post(password_reset::redeem_password_reset),
         )
+        .route("/admin", get(admin::dashboard))
+        .route(
+            "/admin/login",
+            get(admin::login_page).post(admin::login_submit),
+        )
+        .route("/admin/logout", post(admin::logout))
         .route("/admin/invites", get(list_invites).post(create_invite))
         .route(
             "/admin/password-resets",
-            post(password_reset::create_password_reset),
+            get(password_reset::list_password_resets).post(password_reset::create_password_reset),
+        )
+        .route(
+            "/admin/password-resets/{reset_id}/expire",
+            post(password_reset::expire_password_reset),
+        )
+        .route(
+            "/admin/password-resets/{reset_id}/revoke",
+            post(password_reset::revoke_password_reset),
+        )
+        .route("/admin/ui/invites", post(admin::create_invite))
+        .route(
+            "/admin/ui/invites/{invite_id}/expire",
+            post(admin::expire_invite),
+        )
+        .route(
+            "/admin/ui/invites/{invite_id}/revoke",
+            post(admin::revoke_invite),
+        )
+        .route(
+            "/admin/ui/invites/{invite_id}/rotate",
+            post(admin::rotate_invite),
+        )
+        .route("/admin/ui/resets", post(admin::create_reset))
+        .route(
+            "/admin/ui/resets/{reset_id}/expire",
+            post(admin::expire_reset),
+        )
+        .route(
+            "/admin/ui/resets/{reset_id}/revoke",
+            post(admin::revoke_reset),
         )
         .route(
             "/admin/synapse-health",
@@ -176,7 +221,9 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/admin/invites/revoke-all", post(revoke_all_invites))
         .route("/admin/invites/{invite_id}/revoke", post(revoke_invite))
+        .route("/admin/invites/{invite_id}/expire", post(expire_invite))
         .route("/admin/invites/{invite_id}/rotate", post(rotate_invite))
+        .layer(middleware::from_fn(security_headers))
         .with_state(AppState {
             config: config.clone(),
         });
@@ -323,6 +370,7 @@ fn init_database(path: &Path) -> Result<(), AppError> {
             claimed_by TEXT,
             redeemed_at INTEGER,
             redeemed_by TEXT,
+            revoked_at INTEGER,
             logout_devices INTEGER NOT NULL DEFAULT 0,
             last_failure_reason TEXT,
             last_failure_at INTEGER
@@ -476,94 +524,21 @@ fn validate_password(password: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn html_document(title: &str, body: String) -> String {
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{title}</title>
-  <style>
-    :root {{ color-scheme: light dark; }}
-    body {{ margin: 0; padding: 0; background: #111827; color: #f9fafb; }}
-    main {{ max-width: 40rem; margin: 0 auto; padding: 2rem 1.25rem 3rem; }}
-    .card {{ background: #1f2937; border: 1px solid #374151; border-radius: 1rem; padding: 1.25rem; box-shadow: 0 10px 30px rgba(0,0,0,0.2); }}
-    h1 {{ margin: 0 0 0.5rem; font-size: 1.75rem; line-height: 1.2; }}
-    p {{ line-height: 1.55; color: #d1d5db; }}
-    label {{ display: block; margin: 1rem 0 0.35rem; font-weight: 600; }}
-    input {{ width: 100%; box-sizing: border-box; border: 1px solid #4b5563; border-radius: 0.75rem; padding: 0.8rem 0.9rem; background: #111827; color: #f9fafb; }}
-    button {{ margin-top: 1.1rem; border: 0; border-radius: 0.8rem; padding: 0.85rem 1.1rem; background: #4f46e5; color: white; font-weight: 700; cursor: pointer; width: 100%; }}
-    .notice {{ padding: 0.9rem 1rem; border-radius: 0.75rem; margin: 1rem 0; }}
-    .success {{ background: #052e16; color: #bbf7d0; border: 1px solid #166534; }}
-    .error {{ background: #450a0a; color: #fecaca; border: 1px solid #991b1b; }}
-    .notice.form-error {{ margin-top: 0.75rem; font-weight: 800; background: #4c0519; color: #fecaca; border: 2px solid #f87171; box-shadow: 0 0 0 1px rgba(248, 113, 113, 0.18); }}
-    .muted {{ font-size: 0.95rem; color: #9ca3af; }}
-    .small {{ font-size: 0.9rem; }}
-    .notice.info {{ background: rgba(30, 64, 175, 0.18); color: #dbeafe; border: 1px solid rgba(59, 130, 246, 0.35); }}
-    .badge-links {{ display: flex; flex-wrap: nowrap; gap: 0.65rem; margin: 1rem 0 0.35rem; align-items: stretch; }}
-    .badge-links a {{ display: flex; flex: 1 1 0; min-width: 0; align-items: center; justify-content: center; border-radius: 0.75rem; overflow: hidden; }}
-    .badge-links img {{ display: block; width: 100%; max-width: 100%; height: auto; max-height: 3rem; object-fit: contain; }}
-    .badge-links a:hover img {{ filter: brightness(1.06); }}
-    .badge-links a:focus-visible {{ outline: 2px solid #93c5fd; outline-offset: 3px; }}
-    .section-title {{ margin: 0.85rem 0 0.25rem; font-size: 1.05rem; font-weight: 800; color: #f9fafb; }}
-    .client-list {{ margin: 0.45rem 0 0; padding-left: 1.2rem; }}
-    .client-list li + li {{ margin-top: 0.45rem; }}
-    .client-link {{ display: inline-flex; align-items: center; gap: 0.45rem; padding: 0.45rem 0.65rem; border-radius: 0.75rem; background: rgba(17, 24, 39, 0.72); border: 1px solid #374151; color: #e5e7eb; text-decoration: none; font-weight: 600; font-size: 0.92rem; width: fit-content; max-width: 100%; }}
-    .client-link .label {{ color: #9ca3af; font-weight: 700; }}
-    .client-link .url {{ overflow-wrap: anywhere; }}
-    .client-link:hover {{ border-color: #4b5563; }}
-    .client-link:focus-visible {{ outline: 2px solid #93c5fd; outline-offset: 2px; }}
-    .actions {{ display: flex; flex-wrap: wrap; gap: 0.75rem; margin: 0.85rem 0 0.35rem; }}
-    .actions a, .actions button {{ display: inline-flex; align-items: center; justify-content: center; padding: 0.8rem 1rem; border-radius: 0.75rem; border: 1px solid #4b5563; background: #111827; color: #f9fafb; text-decoration: none; font-weight: 700; font-size: 0.95rem; }}
-    .actions a.primary {{ background: #4f46e5; border-color: #4f46e5; }}
-    .actions button {{ cursor: pointer; }}
-    .actions a:hover {{ filter: brightness(1.08); }}
-    .actions button:hover {{ filter: brightness(1.08); }}
-    .actions a:focus-visible, .actions button:focus-visible {{ outline: 2px solid #93c5fd; outline-offset: 2px; }}
-    .copy-status {{ min-height: 1.2rem; margin-top: 0.35rem; color: #c7d2fe; }}
-    .provider-block {{ margin-top: 1rem; padding-top: 0.85rem; border-top: 1px solid #374151; }}
-    .provider-header {{ display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; }}
-    .required-chip {{ display: inline-flex; align-items: center; padding: 0.2rem 0.55rem; border-radius: 999px; background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.35); color: #fde68a; font-size: 0.78rem; font-weight: 800; letter-spacing: 0.02em; text-transform: uppercase; }}
-    .provider-block .small {{ margin-top: 0.25rem; }}
-    .provider-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; margin-top: 0.6rem; }}
-    .provider-url {{ flex: 1 1 18rem; min-width: 0; display: block; padding: 0.68rem 0.8rem; border-radius: 0.75rem; background: rgba(17, 24, 39, 0.88); border: 1px solid #4b5563; font-size: 0.92rem; line-height: 1.35; overflow-wrap: anywhere; word-break: break-word; }}
-    .provider-url .scheme {{ color: #9ca3af; }}
-    .provider-url .host {{ color: #f9fafb; }}
-    .provider-row button {{ width: auto; margin-top: 0; padding: 0.65rem 0.85rem; font-size: 0.9rem; white-space: nowrap; }}
-    .check-row {{ display: flex; align-items: flex-start; gap: 0.55rem; margin-top: 1rem; }}
-    .check-row input[type="checkbox"] {{ width: auto; margin-top: 0.2rem; }}
-    .check-row label {{ display: inline; margin: 0; font-weight: 600; line-height: 1.45; }}
-    .summary-block {{ margin-top: 1rem; padding-top: 0.85rem; border-top: 1px solid #374151; }}
-    .summary-list {{ margin: 0.45rem 0 0; padding-left: 1.2rem; }}
-    .summary-list li + li {{ margin-top: 0.5rem; }}
-    .summary-list strong {{ color: #f9fafb; }}
-    .summary-critical strong, .summary-provider strong {{ color: #fbbf24; }}
-    .summary-provider {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }}
-    .summary-provider-url {{ min-width: 0; overflow-wrap: anywhere; word-break: break-word; color: #f9fafb; padding: 0.15rem 0.45rem; border-radius: 999px; background: rgba(17, 24, 39, 0.88); border: 1px solid #4b5563; }}
-    .summary-copy-button {{ width: auto; margin-top: 0; padding: 0.38rem 0.65rem; font-size: 0.82rem; white-space: nowrap; }}
-    .summary-note {{ margin-top: 0.35rem; color: #9ca3af; }}
-    .intro-list {{ margin: 0.65rem 0 0; padding-left: 1.2rem; }}
-    .intro-list li + li {{ margin-top: 0.5rem; }}
-    .footer-note {{ margin-top: 1rem; }}
-    .matrix-link {{ display: inline-flex; align-items: center; padding: 0.38rem 0.7rem; border-radius: 999px; border: 1px solid #4b5563; background: rgba(17, 24, 39, 0.72); color: #dbeafe; text-decoration: none; font-weight: 700; }}
-    .matrix-link:hover {{ border-color: #60a5fa; color: #eff6ff; }}
-    .matrix-link:focus-visible {{ outline: 2px solid #93c5fd; outline-offset: 2px; }}
-    a {{ color: #93c5fd; }}
-  </style>
-  <script>
-    document.addEventListener("click", function (event) {{
+const PORTAL_CSS: &str = include_str!("../assets/portal.css");
+
+const COPY_JS: &str = r#"<script>
+    document.addEventListener("click", function (event) {
       var node = event.target;
       var button = null;
 
-      while (node && node !== document) {{
-        if (node.matches && node.matches("[data-copy-text]")) {{
+      while (node && node !== document) {
+        if (node.matches && node.matches("[data-copy-text]")) {
           button = node;
           break;
-        }}
+        }
 
         node = node.parentNode;
-      }}
+      }
 
       if (!button) return;
 
@@ -573,51 +548,99 @@ fn html_document(title: &str, body: String) -> String {
       var status = null;
       var card = button;
 
-      while (card && card !== document) {{
-        if (card.classList && card.classList.contains("card")) {{
+      while (card && card !== document) {
+        if (card.classList && card.classList.contains("card")) {
           status = card.querySelector(".copy-status");
           break;
-        }}
+        }
 
         card = card.parentNode;
-      }}
+      }
 
-      function showCopied(originalText) {{
+      function showCopied(originalText) {
         button.textContent = "Copied";
         if (status) status.textContent = "Copied server address.";
-        setTimeout(function () {{
+        setTimeout(function () {
           button.textContent = originalText;
           if (status) status.textContent = "";
-        }}, 1200);
-      }}
+        }, 1200);
+      }
 
       var original = button.textContent || "Copy";
 
-      if (navigator.clipboard && navigator.clipboard.writeText) {{
-        navigator.clipboard.writeText(text).then(function () {{
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
           showCopied(original);
-        }}).catch(function () {{
+        }).catch(function () {
           if (status) status.textContent = "Could not copy automatically. Select the address and copy it manually.";
-        }});
-      }} else {{
+        });
+      } else {
         if (status) status.textContent = "Could not copy automatically. Select the address and copy it manually.";
-      }}
-    }});
-  </script>
+      }
+    });
+</script>"#;
+
+fn html_document(title: &str, body: String, body_class: &str, include_copy_js: bool) -> String {
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f4f6f9" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b111b" media="(prefers-color-scheme: dark)">
+  <meta name="format-detection" content="telephone=no">
+  <title>{title}</title>
+  <style>{css}</style>
+  {copy_js}
 </head>
-<body>
+<body class="{body_class}">
 <main>
 {body}
 </main>
 </body>
-</html>"#,
+</html>"##,
         title = encode_minimal(title),
         body = body,
+        css = PORTAL_CSS,
+        copy_js = if include_copy_js { COPY_JS } else { "" },
+        body_class = encode_minimal(body_class),
     )
 }
 
 fn page(title: &str, content: &str) -> Html<String> {
-    Html(html_document(title, content.to_owned()))
+    Html(html_document(title, content.to_owned(), "", true))
+}
+
+fn page_admin(title: &str, content: &str) -> Html<String> {
+    Html(html_document(title, content.to_owned(), "admin", false))
+}
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    response
 }
 
 fn invite_link(config: &Config, token: &str) -> String {
@@ -1563,12 +1586,20 @@ async fn create_invite(
     }
 }
 
-async fn list_invites(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn list_invites(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListInvitesQuery>,
+) -> Response {
     if !is_authorized(&headers, &state.config.admin_token) {
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
 
-    match list_invites_records(&state.config.database_path) {
+    match list_invites_records(
+        &state.config.database_path,
+        query.status.as_deref(),
+        query.limit.unwrap_or(100),
+    ) {
         Ok(records) => Json(records).into_response(),
         Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
@@ -1591,6 +1622,27 @@ async fn revoke_invite(
         request.reason.as_deref(),
     ) {
         Ok(()) => Json(json!({"status":"revoked"})).into_response(),
+        Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn expire_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(invite_id): AxumPath<String>,
+    Json(request): Json<RevokeInviteRequest>,
+) -> Response {
+    if !is_authorized(&headers, &state.config.admin_token) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    match expire_invite_record(
+        &state.config.database_path,
+        &invite_id,
+        request.reason.as_deref(),
+    ) {
+        Ok(()) => Json(json!({"status":"expired"})).into_response(),
         Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -1629,6 +1681,7 @@ async fn rotate_invite(
     match rotate_invite_record(state.config.clone(), &invite_id, request.reason.as_deref()) {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
+        Err(AppError::Provisioning(message)) => json_error(StatusCode::CONFLICT, message),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
@@ -1638,7 +1691,7 @@ fn load_invite_status(database_path: &Path, token: &str) -> Result<Option<Invite
     let record = conn
         .query_row(
             r#"
-            SELECT invite_id, token_preview, created_at, expires_at, created_by, use_limit, use_count,
+            SELECT invite_id, token_preview, created_at, expires_at, created_by, note, use_limit, use_count,
                    revoked_at, claimed_at, claimed_until, claimed_by, redeemed_at, redeemed_by,
                    last_failure_reason, last_failure_at
             FROM invites
@@ -1652,16 +1705,17 @@ fn load_invite_status(database_path: &Path, token: &str) -> Result<Option<Invite
                     created_at: row.get(2)?,
                     expires_at: row.get(3)?,
                     created_by: row.get(4)?,
-                    use_limit: row.get(5)?,
-                    use_count: row.get(6)?,
-                    revoked_at: row.get(7)?,
-                    claimed_at: row.get(8)?,
-                    claimed_until: row.get(9)?,
-                    claimed_by: row.get(10)?,
-                    redeemed_at: row.get(11)?,
-                    redeemed_by: row.get(12)?,
-                    last_failure_reason: row.get(13)?,
-                    last_failure_at: row.get(14)?,
+                    note: row.get(5)?,
+                    use_limit: row.get(6)?,
+                    use_count: row.get(7)?,
+                    revoked_at: row.get(8)?,
+                    claimed_at: row.get(9)?,
+                    claimed_until: row.get(10)?,
+                    claimed_by: row.get(11)?,
+                    redeemed_at: row.get(12)?,
+                    redeemed_by: row.get(13)?,
+                    last_failure_reason: row.get(14)?,
+                    last_failure_at: row.get(15)?,
                 })
             },
         )
@@ -1684,7 +1738,7 @@ fn create_invite_record(
         .expires_in_hours
         .unwrap_or(config.default_invite_ttl_hours)
         .max(1);
-    let use_limit = request.use_limit.unwrap_or(config.default_use_limit).max(1);
+    let use_limit = request.use_limit.unwrap_or(config.default_use_limit).max(0);
     let expires_at = now + (expires_in_hours * 3600);
     let note = request.note;
 
@@ -1733,19 +1787,38 @@ fn create_invite_record(
     })
 }
 
-fn list_invites_records(database_path: &Path) -> Result<Vec<InviteRecord>, AppError> {
-    let conn = open_connection(database_path)?;
-    let mut stmt = conn.prepare(
+fn list_invites_records(
+    database_path: &Path,
+    status: Option<&str>,
+    limit: i64,
+) -> Result<Vec<InviteRecord>, AppError> {
+    let now = now_ts();
+    let limit = limit.clamp(1, 500);
+    let filter = match status.unwrap_or("all") {
+        "active" => format!(
+            "WHERE revoked_at IS NULL AND expires_at > {now} AND (use_limit = 0 OR use_count < use_limit)"
+        ),
+        "expired" => format!("WHERE revoked_at IS NULL AND expires_at <= {now}"),
+        "revoked" => "WHERE revoked_at IS NOT NULL".to_owned(),
+        "used" => format!(
+            "WHERE revoked_at IS NULL AND expires_at > {now} AND use_limit > 0 AND use_count >= use_limit"
+        ),
+        _ => String::new(),
+    };
+    let sql = format!(
         r#"
-        SELECT invite_id, token_preview, created_at, expires_at, created_by, use_limit, use_count,
+        SELECT invite_id, token_preview, created_at, expires_at, created_by, note, use_limit, use_count,
                revoked_at, claimed_at, claimed_until, claimed_by, redeemed_at, redeemed_by,
                last_failure_reason, last_failure_at
         FROM invites
+        {filter}
         ORDER BY created_at DESC
-        LIMIT 100
-        "#,
-    )?;
+        LIMIT {limit}
+        "#
+    );
 
+    let conn = open_connection(database_path)?;
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |row| {
         Ok(InviteRecord {
             invite_id: row.get(0)?,
@@ -1753,16 +1826,17 @@ fn list_invites_records(database_path: &Path) -> Result<Vec<InviteRecord>, AppEr
             created_at: row.get(2)?,
             expires_at: row.get(3)?,
             created_by: row.get(4)?,
-            use_limit: row.get(5)?,
-            use_count: row.get(6)?,
-            revoked_at: row.get(7)?,
-            claimed_at: row.get(8)?,
-            claimed_until: row.get(9)?,
-            claimed_by: row.get(10)?,
-            redeemed_at: row.get(11)?,
-            redeemed_by: row.get(12)?,
-            last_failure_reason: row.get(13)?,
-            last_failure_at: row.get(14)?,
+            note: row.get(5)?,
+            use_limit: row.get(6)?,
+            use_count: row.get(7)?,
+            revoked_at: row.get(8)?,
+            claimed_at: row.get(9)?,
+            claimed_until: row.get(10)?,
+            claimed_by: row.get(11)?,
+            redeemed_at: row.get(12)?,
+            redeemed_by: row.get(13)?,
+            last_failure_reason: row.get(14)?,
+            last_failure_at: row.get(15)?,
         })
     })?;
 
@@ -1805,6 +1879,41 @@ fn revoke_invite_record(
         invite_id,
         &token_hash,
         "revoked",
+        Some("admin-api"),
+        reason,
+    )?;
+    Ok(())
+}
+
+fn expire_invite_record(
+    database_path: &Path,
+    invite_id: &str,
+    reason: Option<&str>,
+) -> Result<(), AppError> {
+    let now = now_ts();
+    let conn = open_connection(database_path)?;
+    let mut stmt = conn.prepare("SELECT token_hash FROM invites WHERE invite_id = ?1")?;
+    let token_hash = stmt
+        .query_row(params![invite_id], |row| row.get::<_, String>(0))
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Invite not found.".into()))?;
+
+    conn.execute(
+        r#"
+        UPDATE invites
+        SET expires_at = CASE WHEN expires_at > ?2 THEN ?2 ELSE expires_at END,
+            claimed_at = NULL,
+            claimed_until = NULL,
+            claimed_by = NULL
+        WHERE invite_id = ?1
+        "#,
+        params![invite_id, now],
+    )?;
+    record_event(
+        &conn,
+        invite_id,
+        &token_hash,
+        "expired",
         Some("admin-api"),
         reason,
     )?;

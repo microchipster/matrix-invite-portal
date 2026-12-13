@@ -95,6 +95,7 @@ pub(crate) const ERROR_TITLE: &str = "Something went wrong";
 pub(crate) const ERROR_CARD: &str = r#"<div class="card"><h1>Something went wrong</h1><p class="muted">Something went wrong. Please try again later.</p></div>"#;
 pub(crate) const RESET_NOT_FOUND_CARD: &str = r#"<div class="card"><h1>Reset link not found</h1><p class="muted">This password reset link is not valid. It may have been removed or already used.</p></div>"#;
 pub(crate) const RESET_EXPIRED_CARD: &str = r#"<div class="card"><h1>Reset link expired</h1><p class="muted">This password reset link has expired. Ask the person who sent it for a new one.</p></div>"#;
+pub(crate) const RESET_CANCELLED_CARD: &str = r#"<div class="card"><h1>Reset link cancelled</h1><p class="muted">This password reset link was cancelled by an administrator. Ask the person who sent it for a new one.</p></div>"#;
 pub(crate) const RESET_BUSY_CARD: &str = r#"<div class="card"><h1>Reset link busy</h1><p class="muted">This link is being used right now. Wait a moment and try again.</p></div>"#;
 pub(crate) const RESET_FAILED_CARD: &str = r#"<div class="card"><h1>Password reset failed</h1><p class="muted">We could not reset your password. Try again, or ask the person who sent you this link for help.</p></div>"#;
 

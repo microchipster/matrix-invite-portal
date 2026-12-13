@@ -24,26 +24,54 @@ struct PasswordResetRecord {
     expires_at: i64,
     user_id: String,
     redeemed_at: Option<i64>,
+    revoked_at: Option<i64>,
     logout_devices: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PasswordResetListRecord {
+    pub(crate) reset_id: String,
+    pub(crate) token_preview: String,
+    pub(crate) created_at: i64,
+    pub(crate) expires_at: i64,
+    pub(crate) created_by: String,
+    pub(crate) note: Option<String>,
+    pub(crate) user_id: String,
+    pub(crate) revoked_at: Option<i64>,
+    pub(crate) redeemed_at: Option<i64>,
+    pub(crate) redeemed_by: Option<String>,
+    pub(crate) last_failure_reason: Option<String>,
+    pub(crate) last_failure_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreatePasswordResetRequest {
-    user_id: String,
-    created_by: Option<String>,
-    note: Option<String>,
-    expires_in_hours: Option<i64>,
+    pub(crate) user_id: String,
+    pub(crate) created_by: Option<String>,
+    pub(crate) note: Option<String>,
+    pub(crate) expires_in_hours: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
-struct CreatePasswordResetResponse {
-    reset_id: String,
-    reset_url: String,
-    token: String,
-    token_preview: String,
-    created_at: i64,
-    expires_at: i64,
-    user_id: String,
+pub(crate) struct CreatePasswordResetResponse {
+    pub(crate) reset_id: String,
+    pub(crate) reset_url: String,
+    pub(crate) token: String,
+    pub(crate) token_preview: String,
+    pub(crate) created_at: i64,
+    pub(crate) expires_at: i64,
+    pub(crate) user_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PasswordResetListQuery {
+    status: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PasswordResetActionRequest {
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,10 +109,18 @@ pub(crate) async fn create_password_reset(
         );
     }
 
-    let user_id = request.user_id;
-    if let Err(message) = validate_user_id(&user_id) {
-        return json_error(StatusCode::BAD_REQUEST, message);
+    match create_password_reset_record(config, request) {
+        Ok(response) => Json(response).into_response(),
+        Err(AppError::Config(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
+}
+
+pub(crate) fn create_password_reset_record(
+    config: &Config,
+    request: CreatePasswordResetRequest,
+) -> Result<CreatePasswordResetResponse, AppError> {
+    validate_user_id(&request.user_id).map_err(AppError::Config)?;
 
     let token = generate_token();
     let reset_id = generate_reset_id();
@@ -96,14 +132,13 @@ pub(crate) async fn create_password_reset(
         .unwrap_or(config.default_password_reset_ttl_hours)
         .max(1);
     let expires_at = now + expires_in_hours * 60 * 60;
-    let created_by = request.created_by.unwrap_or_else(|| "unknown".to_owned());
+    let created_by = request
+        .created_by
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "admin-api".to_owned());
 
-    let conn = match open_connection(&config.database_path) {
-        Ok(conn) => conn,
-        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
-
-    if let Err(err) = conn.execute(
+    let conn = open_connection(&config.database_path)?;
+    conn.execute(
         r#"
         INSERT INTO password_resets (
             reset_id,
@@ -119,10 +154,11 @@ pub(crate) async fn create_password_reset(
             claimed_by,
             redeemed_at,
             redeemed_by,
+            revoked_at,
             logout_devices,
             last_failure_reason,
             last_failure_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL)
         "#,
         params![
             reset_id,
@@ -132,22 +168,80 @@ pub(crate) async fn create_password_reset(
             expires_at,
             created_by,
             request.note,
-            user_id,
+            request.user_id,
         ],
-    ) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
-    }
+    )?;
 
-    Json(CreatePasswordResetResponse {
+    Ok(CreatePasswordResetResponse {
         reset_id,
         reset_url: reset_link(config, &token),
         token,
         token_preview,
         created_at: now,
         expires_at,
-        user_id,
+        user_id: request.user_id,
     })
-    .into_response()
+}
+
+pub(crate) async fn list_password_resets(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(query): Query<PasswordResetListQuery>,
+) -> Response {
+    if !crate::is_authorized(&headers, &state.config.admin_token) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    match list_password_resets_records(
+        &state.config.database_path,
+        query.status.as_deref(),
+        query.limit.unwrap_or(100),
+    ) {
+        Ok(records) => Json(records).into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+pub(crate) async fn expire_password_reset(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    AxumPath(reset_id): AxumPath<String>,
+    Json(request): Json<PasswordResetActionRequest>,
+) -> Response {
+    if !crate::is_authorized(&headers, &state.config.admin_token) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    match expire_password_reset_record(
+        &state.config.database_path,
+        &reset_id,
+        request.reason.as_deref(),
+    ) {
+        Ok(()) => Json(serde_json::json!({"status":"expired"})).into_response(),
+        Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+pub(crate) async fn revoke_password_reset(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    AxumPath(reset_id): AxumPath<String>,
+    Json(request): Json<PasswordResetActionRequest>,
+) -> Response {
+    if !crate::is_authorized(&headers, &state.config.admin_token) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    match revoke_password_reset_record(
+        &state.config.database_path,
+        &reset_id,
+        request.reason.as_deref(),
+    ) {
+        Ok(()) => Json(serde_json::json!({"status":"revoked"})).into_response(),
+        Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
 }
 
 pub(crate) async fn show_password_reset(
@@ -185,6 +279,14 @@ pub(crate) async fn show_password_reset(
             )
         }
     };
+
+    if record.revoked_at.is_some() {
+        return html_error(
+            StatusCode::GONE,
+            "Reset link cancelled",
+            copy::RESET_CANCELLED_CARD,
+        );
+    }
 
     let now = now_ts();
     if record.redeemed_at.is_some() || matches!(query.step.as_deref(), Some("summary")) {
@@ -778,6 +880,7 @@ fn load_password_reset_record(
             expires_at,
             user_id,
             redeemed_at,
+            revoked_at,
             logout_devices
         FROM password_resets
         WHERE token_hash = ?1
@@ -788,7 +891,8 @@ fn load_password_reset_record(
                 expires_at: row.get(0)?,
                 user_id: row.get(1)?,
                 redeemed_at: row.get(2)?,
-                logout_devices: row.get(3)?,
+                revoked_at: row.get(3)?,
+                logout_devices: row.get(4)?,
             })
         },
     )
@@ -810,6 +914,7 @@ fn claim_password_reset(
         SET claimed_at = ?2, claimed_until = ?3, claimed_by = ?4
         WHERE token_hash = ?1
           AND redeemed_at IS NULL
+          AND revoked_at IS NULL
           AND expires_at > ?2
           AND (claimed_until IS NULL OR claimed_until < ?2)
         "#,
@@ -867,7 +972,118 @@ fn mark_password_reset_failure(
     Ok(())
 }
 
+pub(crate) fn list_password_resets_records(
+    database_path: &std::path::Path,
+    status: Option<&str>,
+    limit: i64,
+) -> Result<Vec<PasswordResetListRecord>, AppError> {
+    let now = now_ts();
+    let limit = limit.clamp(1, 500);
+    let filter = match status.unwrap_or("all") {
+        "active" => {
+            format!("WHERE revoked_at IS NULL AND redeemed_at IS NULL AND expires_at > {now}")
+        }
+        "expired" => {
+            format!("WHERE revoked_at IS NULL AND redeemed_at IS NULL AND expires_at <= {now}")
+        }
+        "redeemed" => "WHERE redeemed_at IS NOT NULL".to_owned(),
+        "revoked" => "WHERE revoked_at IS NOT NULL".to_owned(),
+        _ => String::new(),
+    };
+    let sql = format!(
+        r#"
+        SELECT reset_id, token_preview, created_at, expires_at, created_by, note, user_id,
+               revoked_at, redeemed_at, redeemed_by, last_failure_reason, last_failure_at
+        FROM password_resets
+        {filter}
+        ORDER BY created_at DESC
+        LIMIT {limit}
+        "#
+    );
+
+    let conn = open_connection(database_path)?;
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| {
+        Ok(PasswordResetListRecord {
+            reset_id: row.get(0)?,
+            token_preview: row.get(1)?,
+            created_at: row.get(2)?,
+            expires_at: row.get(3)?,
+            created_by: row.get(4)?,
+            note: row.get(5)?,
+            user_id: row.get(6)?,
+            revoked_at: row.get(7)?,
+            redeemed_at: row.get(8)?,
+            redeemed_by: row.get(9)?,
+            last_failure_reason: row.get(10)?,
+            last_failure_at: row.get(11)?,
+        })
+    })?;
+
+    let mut records = Vec::new();
+    for row in rows {
+        records.push(row?);
+    }
+
+    Ok(records)
+}
+
+pub(crate) fn expire_password_reset_record(
+    database_path: &std::path::Path,
+    reset_id: &str,
+    _reason: Option<&str>,
+) -> Result<(), AppError> {
+    let now = now_ts();
+    let conn = open_connection(database_path)?;
+    let updated = conn.execute(
+        r#"
+        UPDATE password_resets
+        SET expires_at = CASE WHEN expires_at > ?2 THEN ?2 ELSE expires_at END,
+            claimed_at = NULL,
+            claimed_until = NULL,
+            claimed_by = NULL
+        WHERE reset_id = ?1
+        "#,
+        params![reset_id, now],
+    )?;
+    if updated == 0 {
+        return Err(AppError::NotFound("Password reset not found.".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn revoke_password_reset_record(
+    database_path: &std::path::Path,
+    reset_id: &str,
+    _reason: Option<&str>,
+) -> Result<(), AppError> {
+    let now = now_ts();
+    let conn = open_connection(database_path)?;
+    let updated = conn.execute(
+        r#"
+        UPDATE password_resets
+        SET revoked_at = COALESCE(revoked_at, ?2),
+            claimed_at = NULL,
+            claimed_until = NULL,
+            claimed_by = NULL
+        WHERE reset_id = ?1
+        "#,
+        params![reset_id, now],
+    )?;
+    if updated == 0 {
+        return Err(AppError::NotFound("Password reset not found.".into()));
+    }
+    Ok(())
+}
+
 pub(crate) fn migrate_password_resets_schema(_conn: &Connection) -> Result<(), AppError> {
+    if !column_exists(_conn, "password_resets", "revoked_at")? {
+        _conn.execute(
+            "ALTER TABLE password_resets ADD COLUMN revoked_at INTEGER",
+            [],
+        )?;
+    }
+
     if column_exists(_conn, "password_resets", "summary_password")? {
         _conn.execute(
             r#"
