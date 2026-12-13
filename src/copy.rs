@@ -100,10 +100,10 @@ pub(crate) const LINK_TRY_AGAIN: &str = "Try again";
 
 pub(crate) const INVITE_EYEBROW: &str = "You're invited";
 pub(crate) const INVITE_TAGLINE: &str =
-    "A private Matrix server for the people in this community. Chat, call, and stay in touch.";
+    "A private Matrix server for this community. Chat and stay in touch.";
 pub(crate) const INVITE_FACTS: &str = r#"<div class="facts">
   <div class="fact"><span class="fact-dot"></span><div><strong>Invite only</strong><span>Only people with a link can join.</span></div></div>
-  <div class="fact"><span class="fact-dot"></span><div><strong>Encrypted</strong><span>Messages are end-to-end encrypted.</span></div></div>
+  <div class="fact"><span class="fact-dot"></span><div><strong>Encrypted</strong><span>Private chats can be end-to-end encrypted.</span></div></div>
   <div class="fact"><span class="fact-dot"></span><div><strong>Any device</strong><span>Element works on web, desktop, iOS, and Android.</span></div></div>
 </div>"#;
 pub(crate) const INVITE_HOW_IT_WORKS: &str = r#"<ol class="flow-steps">
@@ -124,7 +124,7 @@ pub(crate) const FORM_EYEBROW: &str = "Step 2 of 3";
 pub(crate) const SUMMARY_EYEBROW: &str = "Step 3 of 3";
 pub(crate) const RECOVERY_KEY_HEADING: &str = "Save your recovery key";
 pub(crate) const RECOVERY_KEY_BODY: &str =
-    "After you sign in, Element shows a <strong>Recovery key</strong> once. Save it in your password manager before you close the app.";
+    "After you sign in, accept Element&rsquo;s offer to set up a <strong>Recovery key</strong>, then save that key in your password manager before you close the app.";
 pub(crate) const RECOVERY_KEY_WARNING: &str =
     "Without it, encrypted messages cannot be recovered. We cannot recover the key for you.";
 

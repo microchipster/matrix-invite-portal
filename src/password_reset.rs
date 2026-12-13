@@ -625,7 +625,7 @@ fn password_reset_summary_state_script(token: &str) -> String {
         r#"
 <script>
   (() => {{
-    const block = document.querySelector('[data-summary-key="{}"]');
+    const block = document.querySelector('[data-summary-token="{}"]');
     if (!block) return;
 
     const key = block.dataset.summaryKey;
@@ -654,7 +654,6 @@ fn password_reset_summary_state_script(token: &str) -> String {
     const readSnapshot = () => {{
       const state =
         parseSnapshot(window.localStorage.getItem(key)) ||
-        parseSnapshot(window.name) ||
         parseSnapshot(window.history.state && window.history.state.matrixInvitePortalSummary);
       if (state && Date.now() - state.saved_at <= maxAgeMs) {{
         return state;
@@ -668,7 +667,6 @@ fn password_reset_summary_state_script(token: &str) -> String {
 
     const persistSnapshot = (data) => {{
       window.localStorage.setItem(key, JSON.stringify(data));
-      window.name = JSON.stringify(data);
       try {{
         window.history.replaceState({{ matrixInvitePortalSummary: data }}, '', summaryUrl);
       }} catch (_) {{}}
@@ -1108,4 +1106,17 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, A
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_script_selects_the_block_by_token_and_never_uses_window_name() {
+        let script = password_reset_summary_state_script("reset-token");
+        assert!(script.contains("data-summary-token=\"reset-token\""));
+        assert!(!script.contains("data-summary-key=\"reset-token\""));
+        assert!(!script.contains("window.name"));
+    }
 }

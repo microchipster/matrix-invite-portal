@@ -954,7 +954,6 @@ fn onboarding_intro(config: &Config, token: &str) -> String {
     const readSnapshot = () => {{
       const state =
         parseSnapshot(window.localStorage.getItem(summaryKey)) ||
-        parseSnapshot(window.name) ||
         parseSnapshot(window.history.state && window.history.state.matrixInvitePortalSummary);
       if (state && Date.now() - state.saved_at <= maxAgeMs) {{
         return state;
@@ -967,8 +966,7 @@ fn onboarding_intro(config: &Config, token: &str) -> String {
 
       try {{
         window.localStorage.setItem(summaryKey, JSON.stringify(state));
-        window.name = JSON.stringify(state);
-        window.history.replaceState({{ matrixInvitePortalSummary: state }}, '', summaryUrl);
+          window.history.replaceState({{ matrixInvitePortalSummary: state }}, '', summaryUrl);
       }} catch (_) {{}}
 
       window.location.replace(summaryUrl);
@@ -1021,7 +1019,6 @@ fn clear_summary_state_page(token: &str) -> String {
     try {{
       window.localStorage.removeItem(summaryKey);
       window.localStorage.removeItem(draftKey);
-      window.name = '';
       window.history.replaceState(null, '', '/invite/' + token);
     }} catch (_) {{}}
     window.location.replace('/invite/' + token);
@@ -1179,7 +1176,6 @@ fn draft_state_script(token: &str) -> String {
     const readSnapshot = () => {{
       const state =
         parseSnapshot(window.localStorage.getItem(summaryKey)) ||
-        parseSnapshot(window.name) ||
         parseSnapshot(window.history.state && window.history.state.matrixInvitePortalSummary);
       if (state && Date.now() - state.saved_at <= maxAgeMs) {{
         return state;
@@ -1198,16 +1194,14 @@ fn draft_state_script(token: &str) -> String {
       try {{
         window.localStorage.removeItem(summaryKey);
         window.localStorage.removeItem(draftKey);
-        window.name = '';
-      }} catch (_) {{}}
+        }} catch (_) {{}}
     }}
 
     try {{
       const state = readSnapshot();
       if (state) {{
         window.localStorage.setItem(summaryKey, JSON.stringify(state));
-        window.name = JSON.stringify(state);
-        try {{
+          try {{
           window.history.replaceState({{ matrixInvitePortalSummary: state }}, '', summaryUrl);
         }} catch (_) {{}}
         window.location.replace(summaryUrl);
@@ -1275,7 +1269,6 @@ fn summary_state_script(token: &str) -> String {
     const readSnapshot = () => {{
       const state =
         parseSnapshot(window.localStorage.getItem(key)) ||
-        parseSnapshot(window.name) ||
         parseSnapshot(window.history.state && window.history.state.matrixInvitePortalSummary);
       if (state && Date.now() - state.saved_at <= maxAgeMs) {{
         return state;
@@ -1290,13 +1283,11 @@ fn summary_state_script(token: &str) -> String {
 
     const persistSnapshot = (data) => {{
       window.localStorage.setItem(key, JSON.stringify(data));
-      window.name = JSON.stringify(data);
     }};
 
     const clearSnapshot = () => {{
       window.localStorage.removeItem(key);
       window.localStorage.removeItem(draftKey);
-      window.name = '';
     }};
 
     const restoreSummary = () => {{
@@ -2470,5 +2461,47 @@ mod invite_flow_tests {
         assert!(!html.contains("<img src=x"));
         assert!(html.contains("&lt;img src=x"));
         assert!(html.contains("a&amp;b&quot;c"));
+    }
+}
+
+#[cfg(test)]
+mod credential_storage_tests {
+    use super::*;
+
+    #[test]
+    fn no_page_stores_credentials_in_window_name() {
+        // window.name survives cross-origin navigation. A credential there is
+        // readable by any site opened in the same tab, so the portal must not
+        // use it as a storage fallback.
+        let cfg = Config {
+            listen_addr: "127.0.0.1:0".parse().expect("addr"),
+            database_path: PathBuf::from(":memory:"),
+            provisioning_timeout_seconds: 10,
+            provisioning_claim_timeout_seconds: 30,
+            default_invite_ttl_hours: 24,
+            default_use_limit: 1,
+            default_password_reset_ttl_hours: 24,
+            admin_token: "test-admin-token".to_string(),
+            synapse_admin_api_base_url: "http://127.0.0.1:9/_synapse/admin".to_string(),
+            synapse_registration_shared_secret: "test-shared-secret".to_string(),
+            synapse_admin_access_token: None,
+            public_base_url: None,
+            portal_title: "Join example".to_string(),
+            portal_success_message: "Account created.".to_string(),
+            portal_failure_message: "Could not create account.".to_string(),
+            portal_root_message: "Invite only.".to_string(),
+            homeserver_url: "https://matrix.example.com".to_string(),
+            info_website_url: "https://example.com/help".to_string(),
+        };
+        for page in [
+            onboarding_intro(&cfg, "token"),
+            onboarding_summary(&cfg, "token", Some("alice"), Some("pw"), Some(1)),
+            invite_form_html(&cfg, "token", ""),
+            summary_state_script("token"),
+            draft_state_script("token"),
+            clear_summary_state_page("token"),
+        ] {
+            assert!(!page.contains("window.name"), "credential leak in {page}");
+        }
     }
 }
