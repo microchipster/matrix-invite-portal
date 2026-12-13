@@ -2374,3 +2374,101 @@ mod ui_tests {
         assert!(html.contains("data-copy-text=\"https://matrix.example.com\""));
     }
 }
+
+#[cfg(test)]
+mod invite_flow_tests {
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            listen_addr: "127.0.0.1:0".parse().expect("addr"),
+            database_path: PathBuf::from(":memory:"),
+            provisioning_timeout_seconds: 10,
+            provisioning_claim_timeout_seconds: 30,
+            default_invite_ttl_hours: 24,
+            default_use_limit: 1,
+            default_password_reset_ttl_hours: 24,
+            admin_token: "test-admin-token".to_string(),
+            synapse_admin_api_base_url: "http://127.0.0.1:9/_synapse/admin".to_string(),
+            synapse_registration_shared_secret: "test-shared-secret".to_string(),
+            synapse_admin_access_token: None,
+            public_base_url: None,
+            portal_title: "Join example".to_string(),
+            portal_success_message: "Account created.".to_string(),
+            portal_failure_message: "Could not create account.".to_string(),
+            portal_root_message: "Invite only.".to_string(),
+            homeserver_url: "https://matrix.example.com".to_string(),
+            info_website_url: "https://example.com/help".to_string(),
+        }
+    }
+
+    #[test]
+    fn landing_names_the_server_and_has_one_primary_action() {
+        let html = onboarding_intro(&config(), "invite-token");
+        assert!(html.contains("Join <span class=\"hero-host\">matrix.example.com</span>"));
+        assert!(html.contains("Create your account"));
+        assert!(html.contains("https://matrix.example.com"));
+        assert!(html.contains("data-copy-text=\"https://matrix.example.com\""));
+        assert!(html.contains("matrix.org"));
+        assert!(
+            html.contains("<details"),
+            "technical detail must be collapsible"
+        );
+        assert!(html.contains("matrix-invite-portal.summary.invite-token"));
+    }
+
+    #[test]
+    fn form_is_step_two_and_explains_username_and_password() {
+        let html = invite_form_html(&config(), "invite-token", "");
+        assert!(html.contains("Step 2 of 3"));
+        assert!(html.contains("data-invite-form-token=\"invite-token\""));
+        assert!(html.contains("aria-describedby=\"username-hint\""));
+        assert!(html.contains("aria-describedby=\"password-hint\""));
+        assert!(html.contains("method=\"post\""));
+        assert!(html.contains("matrix.example.com"));
+    }
+
+    #[test]
+    fn saved_summary_renders_credentials_and_the_recovery_checklist() {
+        let html = onboarding_summary(
+            &config(),
+            "invite-token",
+            Some("alice"),
+            Some("correct-horse"),
+            Some(1_700_000_000),
+        );
+        assert!(html.contains("data-summary-mode=\"save\""));
+        assert!(html.contains("data-summary-token=\"invite-token\""));
+        assert!(html.contains("alice"));
+        assert!(html.contains("correct-horse"));
+        assert!(html.contains("Save your recovery key"));
+        assert!(html.contains("server-switch"));
+        assert!(html.contains("Step 3 of 3"));
+        assert!(html.contains("data-summary-token=\"invite-token\""));
+    }
+
+    #[test]
+    fn loading_summary_has_no_credentials_but_selects_by_token() {
+        let html = onboarding_summary(&config(), "invite-token", None, None, None);
+        assert!(html.contains("data-summary-mode=\"load\""));
+        assert!(html.contains("data-summary-token=\"invite-token\""));
+        assert!(!html.contains("correct-horse"));
+        assert!(html.contains("data-summary-field=\"username\""));
+        // The loader must not use the storage key: that was the silent failure.
+        assert!(!html.contains("querySelector('[data-summary-key=\"invite-token\"]')"));
+    }
+
+    #[test]
+    fn user_values_are_escaped_in_the_summary() {
+        let html = onboarding_summary(
+            &config(),
+            "invite-token",
+            Some("<img src=x onerror=alert(1)>"),
+            Some("a&b\"c"),
+            Some(1_700_000_000),
+        );
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;img src=x"));
+        assert!(html.contains("a&amp;b&quot;c"));
+    }
+}
