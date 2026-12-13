@@ -158,13 +158,8 @@ struct ErrorResponse {
     error: String,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let config = Arc::new(Config::from_env()?);
-    init_database(&config.database_path)?;
-    let listen_addr = config.listen_addr;
-
-    let app = Router::new()
+fn build_app(config: Arc<Config>) -> Router {
+    Router::new()
         .route("/", get(root_page))
         .route("/health", get(health))
         .route("/favicon.ico", get(favicon))
@@ -223,9 +218,16 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/invites/{invite_id}/expire", post(expire_invite))
         .route("/admin/invites/{invite_id}/rotate", post(rotate_invite))
         .layer(middleware::from_fn(security_headers))
-        .with_state(AppState {
-            config: config.clone(),
-        });
+        .with_state(AppState { config })
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let config = Arc::new(Config::from_env()?);
+    init_database(&config.database_path)?;
+    let listen_addr = config.listen_addr;
+
+    let app = build_app(config.clone());
 
     let listener = TcpListener::bind(listen_addr).await?;
     axum::serve(listener, app).await?;
@@ -658,6 +660,12 @@ async fn security_headers(request: Request, next: Next) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';              img-src 'self' data:; font-src 'self' data:; form-action 'self';              base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -2503,5 +2511,340 @@ mod credential_storage_tests {
         ] {
             assert!(!page.contains("window.name"), "credential leak in {page}");
         }
+    }
+}
+
+#[cfg(test)]
+mod api_tests {
+    use super::*;
+    use axum::body::Body;
+    use http_body_util::BodyExt;
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    fn config(dir: &Path) -> Arc<Config> {
+        Arc::new(Config {
+            listen_addr: "127.0.0.1:0".parse().expect("addr"),
+            database_path: dir.join("portal.sqlite3"),
+            provisioning_timeout_seconds: 1,
+            provisioning_claim_timeout_seconds: 30,
+            default_invite_ttl_hours: 24,
+            default_use_limit: 1,
+            default_password_reset_ttl_hours: 24,
+            admin_token: "test-admin-token".to_string(),
+            synapse_admin_api_base_url: "http://127.0.0.1:9/_synapse/admin".to_string(),
+            synapse_registration_shared_secret: "test-shared-secret".to_string(),
+            synapse_admin_access_token: Some("test-admin-api-token".to_string()),
+            public_base_url: Some("https://matrix.example.com".to_string()),
+            portal_title: "Join example".to_string(),
+            portal_success_message: "Account created.".to_string(),
+            portal_failure_message: "Could not create account.".to_string(),
+            portal_root_message: "Invite only.".to_string(),
+            homeserver_url: "https://matrix.example.com".to_string(),
+            info_website_url: "https://example.com/help".to_string(),
+        })
+    }
+
+    fn app() -> (tempfile::TempDir, Router) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = config(dir.path());
+        init_database(&cfg.database_path).expect("schema");
+        (dir, build_app(cfg))
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: &Value,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let request = builder.body(Body::from(body.to_string())).expect("request");
+        let response = app.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, headers, value)
+    }
+
+    fn token_from_url(url: &str) -> String {
+        url.rsplit('/').next().expect("token").to_string()
+    }
+
+    #[tokio::test]
+    async fn invite_lifecycle_is_authorized_and_auditable() {
+        let (_dir, app) = app();
+
+        let (status, _, _) = call(&app, "GET", "/admin/invites", None, &json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, created) = call(
+            &app,
+            "POST",
+            "/admin/invites",
+            Some("test-admin-token"),
+            &json!({
+                "created_by": "api-test",
+                "note": "integration",
+                "expires_in_hours": 24,
+                "use_limit": 5
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let invite_id = created["invite_id"].as_str().expect("invite_id");
+        let token = token_from_url(created["invite_url"].as_str().expect("invite_url"));
+        assert_eq!(created["token"].as_str(), Some(token.as_str()));
+
+        let (status, _, list) = call(
+            &app,
+            "GET",
+            "/admin/invites?status=active&limit=500",
+            Some("test-admin-token"),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list
+            .as_array()
+            .expect("array")
+            .iter()
+            .any(|row| { row["invite_id"] == invite_id && row["note"] == "integration" }));
+
+        let request = Request::builder()
+            .uri(format!("/invite/{token}"))
+            .body(Body::empty())
+            .expect("page request");
+        let page = app.clone().oneshot(request).await.expect("page");
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8_lossy(
+            &page
+                .into_body()
+                .collect()
+                .await
+                .expect("page body")
+                .to_bytes(),
+        )
+        .into_owned();
+        assert!(html.contains("Join matrix.example.com"));
+        assert!(!html.contains("data-summary-token"));
+
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            &format!("/admin/invites/{invite_id}/expire"),
+            Some("test-admin-token"),
+            &json!({"reason": "test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let request = Request::builder()
+            .uri(format!("/invite/{token}"))
+            .body(Body::empty())
+            .expect("expired request");
+        let expired = app.clone().oneshot(request).await.expect("expired");
+        assert_eq!(expired.status(), StatusCode::GONE);
+
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            &format!("/admin/invites/{invite_id}/rotate"),
+            Some("test-admin-token"),
+            &json!({"reason": "test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            &format!("/admin/invites/{invite_id}/revoke"),
+            Some("test-admin-token"),
+            &json!({"reason": "test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn active_invite_rotates_and_old_url_stops_working() {
+        let (_dir, app) = app();
+        let (_, _, created) = call(
+            &app,
+            "POST",
+            "/admin/invites",
+            Some("test-admin-token"),
+            &json!({"created_by": "api-test", "expires_in_hours": 24, "use_limit": 5}),
+        )
+        .await;
+        let invite_id = created["invite_id"].as_str().expect("invite_id");
+        let old_token = token_from_url(created["invite_url"].as_str().expect("url"));
+
+        let (status, _, rotated) = call(
+            &app,
+            "POST",
+            &format!("/admin/invites/{invite_id}/rotate"),
+            Some("test-admin-token"),
+            &json!({"reason": "rotate test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let new_token = token_from_url(rotated["invite_url"].as_str().expect("url"));
+        assert_ne!(old_token, new_token);
+
+        let old_page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/invite/{old_token}"))
+                    .body(Body::empty())
+                    .expect("old request"),
+            )
+            .await
+            .expect("old page");
+        assert_eq!(old_page.status(), StatusCode::NOT_FOUND);
+
+        let new_page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/invite/{new_token}"))
+                    .body(Body::empty())
+                    .expect("new request"),
+            )
+            .await
+            .expect("new page");
+        assert_eq!(new_page.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn reset_lifecycle_expires_and_revokes_links() {
+        let (_dir, app) = app();
+        let (status, _, created) = call(
+            &app,
+            "POST",
+            "/admin/password-resets",
+            Some("test-admin-token"),
+            &json!({"created_by": "api-test", "user_id": "@alice:example.com"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let reset_id = created["reset_id"].as_str().expect("reset_id");
+        let token = token_from_url(created["reset_url"].as_str().expect("reset_url"));
+
+        let (status, _, list) = call(
+            &app,
+            "GET",
+            "/admin/password-resets?status=active&limit=500",
+            Some("test-admin-token"),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list
+            .as_array()
+            .expect("array")
+            .iter()
+            .any(|row| row["reset_id"] == reset_id));
+
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            &format!("/admin/password-resets/{reset_id}/expire"),
+            Some("test-admin-token"),
+            &json!({"reason": "test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let expired = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/reset/{token}"))
+                    .body(Body::empty())
+                    .expect("reset page"),
+            )
+            .await
+            .expect("reset page");
+        assert_eq!(expired.status(), StatusCode::GONE);
+
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            &format!("/admin/password-resets/{reset_id}/revoke"),
+            Some("test-admin-token"),
+            &json!({"reason": "test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn revoke_all_and_security_headers() {
+        let (_dir, app) = app();
+        for _ in 0..2 {
+            let (status, _, _) = call(
+                &app,
+                "POST",
+                "/admin/invites",
+                Some("test-admin-token"),
+                &json!({"created_by": "api-test", "expires_in_hours": 24}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let (status, _, revoked) = call(
+            &app,
+            "POST",
+            "/admin/invites/revoke-all",
+            Some("test-admin-token"),
+            &json!({"reason": "test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(revoked["revoked_count"], 2);
+
+        let (status, _, active) = call(
+            &app,
+            "GET",
+            "/admin/invites?status=active&limit=500",
+            Some("test-admin-token"),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(active.as_array().expect("array").is_empty());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .expect("health"),
+            )
+            .await
+            .expect("health");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("csp")
+            .contains("default-src 'none'"));
     }
 }
