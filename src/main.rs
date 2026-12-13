@@ -43,7 +43,6 @@ struct AppState {
 
 const LEGACY_IOS_BADGE: &[u8] = include_bytes!("../assets/App-store-US-alt.svg");
 const LEGACY_ANDROID_BADGE: &[u8] = include_bytes!("../assets/Google-Play-US.svg");
-const LEGACY_FDROID_BADGE: &[u8] = include_bytes!("../assets/-Get_it_on_F-droid-_Badge.png");
 
 #[derive(Debug, Clone)]
 struct Config {
@@ -525,6 +524,21 @@ fn validate_password(password: &str) -> Result<(), String> {
 }
 
 const PORTAL_CSS: &str = include_str!("../assets/portal.css");
+const ELEMENT_MARK: &str = include_str!("../assets/element.svg");
+const MATRIX_MARK: &str = include_str!("../assets/matrix-logo.svg");
+
+fn site_brand() -> String {
+    format!(
+        r#"<header class="site-brand" aria-label="Element on Matrix">
+  <span class="brand-mark brand-element" aria-hidden="true">{}</span>
+  <span class="brand-word">Element</span>
+  <span class="brand-on">on</span>
+  <span class="brand-mark brand-matrix" aria-hidden="true">{}</span>
+  <span class="brand-word">Matrix</span>
+</header>"#,
+        ELEMENT_MARK, MATRIX_MARK
+    )
+}
 
 const COPY_JS: &str = r#"<script>
     document.addEventListener("click", function (event) {
@@ -543,6 +557,11 @@ const COPY_JS: &str = r#"<script>
       if (!button) return;
 
       var text = button.getAttribute("data-copy-text");
+      if (!text) {
+        var target = button.getAttribute("data-copy-target");
+        var targetNode = target ? document.querySelector(target) : null;
+        text = targetNode ? targetNode.textContent : "";
+      }
       if (!text) return;
 
       var status = null;
@@ -588,14 +607,15 @@ fn html_document(title: &str, body: String, body_class: &str, include_copy_js: b
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f4f6f9" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0b111b" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f7f9fa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#101317" media="(prefers-color-scheme: dark)">
   <meta name="format-detection" content="telephone=no">
   <title>{title}</title>
   <style>{css}</style>
   {copy_js}
 </head>
 <body class="{body_class}">
+{brand}
 <main>
 {body}
 </main>
@@ -606,6 +626,18 @@ fn html_document(title: &str, body: String, body_class: &str, include_copy_js: b
         css = PORTAL_CSS,
         copy_js = if include_copy_js { COPY_JS } else { "" },
         body_class = encode_minimal(body_class),
+        brand = if body_class == "admin" {
+            String::new()
+        } else {
+            site_brand()
+        },
+    )
+}
+
+fn invite_page_title(config: &Config) -> String {
+    format!(
+        "Join {} · Element",
+        homeserver_url_host(&config.homeserver_url)
     )
 }
 
@@ -629,12 +661,6 @@ async fn security_headers(request: Request, next: Next) -> Response {
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-        ),
     );
     headers.insert(
         HeaderName::from_static("permissions-policy"),
@@ -827,72 +853,86 @@ fn data_uri(mime_type: &str, bytes: &[u8]) -> String {
 }
 
 fn invite_form_html(config: &Config, token: &str, notice_html: &str) -> String {
-    let homeserver_display = homeserver_url_host(&config.homeserver_url);
+    let homeserver_host = homeserver_url_host(&config.homeserver_url);
     format!(
         r#"
-<div class="card" data-invite-form-key="{}" data-invite-form-token="{}">
-  <h1>{}</h1>
-  {}
-  {}
-  <form method="post" autocomplete="off">
-    <label for="username">Username</label>
-    <input id="username" name="username" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+<div class="invite-shell">
+  <nav class="steps" aria-label="Signup progress">
+    <span class="step is-done"><span class="step-num">1</span>Welcome</span>
+    <span class="step is-current"><span class="step-num">2</span>Account</span>
+    <span class="step"><span class="step-num">3</span>Connect</span>
+  </nav>
 
-    <label for="password">Password</label>
-    <input id="password" name="password" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+  <div class="card" data-invite-form-key="{key}" data-invite-form-token="{token}">
+    <p class="eyebrow">{eyebrow}</p>
+    <h1>Create your account</h1>
+    <p class="lede">Choose a username and password. Your account lives on this server.</p>
+    {server_note}
+    {notice}
+    <form method="post" autocomplete="off">
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false"
+             minlength="3" maxlength="64" pattern="[A-Za-z0-9._=-]+" required
+             aria-describedby="username-hint">
+      <p id="username-hint" class="form-hint">3–64 characters. Letters, numbers, dots, underscores, hyphens, equals.</p>
 
-    <label for="confirm_password">Confirm password</label>
-    <input id="confirm_password" name="confirm_password" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="new-password" autocapitalize="none"
+             spellcheck="false" minlength="8" required aria-describedby="password-hint">
+      <p id="password-hint" class="form-hint">At least 8 characters. Use a password manager if you can.</p>
 
-    <button type="submit">✨ Create my account</button>
-  </form>
-  <div class="section-title">{}</div>
-  <ul class="client-list">
-    {}
-  </ul>
-  {}
-  <p class="muted small"><a href="/invite/{}">{}</a></p>
+      <label for="confirm_password">Confirm password</label>
+      <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password"
+             autocapitalize="none" spellcheck="false" minlength="8" required>
+
+      <button type="submit" class="btn-block">Create account</button>
+    </form>
+    <p class="quiet">No email address or phone number needed. Keep your real name out of your username.</p>
+    <p class="quiet"><a href="/invite/{token}">Back to the invite</a></p>
+  </div>
 </div>
-{}"#,
-        encode_minimal(token),
-        encode_minimal(token),
-        encode_minimal(&config.portal_title),
-        copy::registering_notice(&homeserver_display),
-        notice_html,
-        copy::SECTION_HOMESERVER,
-        copy::homeserver_item(
-            &config.homeserver_url,
-            &config.homeserver_url,
-            "enter this in your app"
-        ),
-        onboarding_links(config),
-        encode_minimal(token),
-        copy::LINK_READ_INTRO_AGAIN,
-        draft_state_script(token),
+{script}
+"#,
+        key = encode_minimal(token),
+        token = encode_minimal(token),
+        eyebrow = copy::FORM_EYEBROW,
+        server_note = copy::server_note(&homeserver_host, &config.homeserver_url),
+        notice = notice_html,
+        script = draft_state_script(token),
     )
 }
 
-fn onboarding_intro(token: &str, homeserver_url: &str) -> String {
-    let homeserver_host = homeserver_url_host(homeserver_url);
+fn onboarding_intro(config: &Config, token: &str) -> String {
+    let homeserver_host = homeserver_url_host(&config.homeserver_url);
     format!(
         r#"
-<div class="card">
-  <h1>👀 Before you create your account</h1>
-  <p class="muted small">{}</p>
-  <ul class="intro-list">
-    <li>🧭 Later, when your Matrix app asks for a server, choose <strong>Custom account provider</strong> and enter <strong>{}</strong>. Do <strong>not</strong> sign up with matrix.org or any other server.</li>
-    <li>{}</li>
-    <li>🙅 You do not need to give your real name, email, phone number, or photo. Keep them out of your username and profile to protect your privacy.</li>
-    <li>✅ After you sign up, this page will show a checklist with your username, password, homeserver, clients, and help links.</li>
-  </ul>
-  <div class="actions">
-    <a class="primary" href="/invite/{}?step=form">Continue to sign up</a>
-  </div>
+<div class="invite-shell">
+  <section class="hero card">
+    <p class="eyebrow">{eyebrow}</p>
+    <h1>Join <span class="hero-host">{host}</span></h1>
+    <p class="lede">{tagline}</p>
+    <div class="server-chip">
+      <span class="brand-mark brand-matrix" aria-hidden="true">{matrix_logo}</span>
+      <span class="server-chip-label">Matrix server</span>
+      <a class="server-chip-host" href="{url}" target="_blank" rel="noreferrer">{host}</a>
+      <button type="button" class="btn small secondary" data-copy-text="{url}">Copy</button>
+    </div>
+    <a class="button btn-block" href="/invite/{token}?step=form">Create your account</a>
+    <p class="meta">Invite only · Takes about a minute</p>
+  </section>
+
+  {how}
+
+  {facts}
+
+  {fine_print}
+
+  <p class="quiet">Questions? <a href="{info}" target="_blank" rel="noreferrer">Read the guide</a></p>
 </div>
 <script>
   (() => {{
-    const summaryKey = "{}";
-    const token = "{}";
+    const summaryKey = "{storage_key}";
+    const token = "{token}";
     const summaryUrl = '/invite/' + token + '?step=summary';
     const maxAgeMs = 48 * 60 * 60 * 1000;
     const parseSnapshot = (raw) => {{
@@ -948,12 +988,17 @@ fn onboarding_intro(token: &str, homeserver_url: &str) -> String {
   }})();
 </script>
 "#,
-        copy::read_first("signup form"),
-        encode_minimal(&homeserver_host),
-        copy::RECOVERY_KEY_INTRO,
-        encode_minimal(token),
-        encode_minimal(&summary_storage_key(token)),
-        encode_minimal(token),
+        eyebrow = copy::INVITE_EYEBROW,
+        host = encode_minimal(&homeserver_host),
+        tagline = copy::INVITE_TAGLINE,
+        matrix_logo = MATRIX_MARK,
+        url = encode_minimal(&config.homeserver_url),
+        token = encode_minimal(token),
+        how = copy::INVITE_HOW_IT_WORKS,
+        facts = copy::INVITE_FACTS,
+        fine_print = copy::INVITE_FINE_PRINT,
+        info = encode_minimal(&config.info_website_url),
+        storage_key = encode_minimal(&summary_storage_key(token)),
     )
 }
 
@@ -1005,38 +1050,94 @@ fn onboarding_summary(
     let password_value = password.unwrap_or("");
     format!(
         r#"
-<div class="summary-block" data-summary-mode="{}" data-summary-key="{}" data-summary-token="{}" data-summary-username="{}" data-summary-password="{}" data-summary-saved-at="{}">
-  <div class="section-title">{}</div>
-  <ul class="summary-list">
-    <li><strong>Username:</strong> <span data-summary-field="username">{}</span></li>
-    <li><strong>Password:</strong> <span data-summary-field="password">{}</span></li>
-    {}
-    {}
-    {}
-    {}
-  </ul>
+<div class="invite-shell summary-block"
+     data-summary-mode="{mode}"
+     data-summary-key="{key}"
+     data-summary-token="{token}"
+     data-summary-username="{username}"
+     data-summary-password="{password}"
+     data-summary-saved-at="{saved_at}">
+  <div class="summary-hero card">
+    <p class="eyebrow">{eyebrow}</p>
+    <h1>Your account is ready</h1>
+    <p class="lede">{success}</p>
+  </div>
+
+  <section class="card">
+    <div class="card-head"><h2>Your sign-in details</h2><span class="pill">Save these</span></div>
+    <div class="credentials">
+      {username_row}
+      {password_row}
+    </div>
+    <p class="quiet">Kept in this browser for 48 hours so you can come back to this page.</p>
+  </section>
+
+  {server_switch}
+
+  <section class="card">
+    <div class="card-head"><h2>1. Open Element</h2><span class="pill">Recommended</span></div>
+    <p>Install Element X, or use Element Web in your browser.</p>
+    {links}
+  </section>
+
+  <section class="card">
+    <h2>2. Sign in</h2>
+    <p>Use the username and password above. When Element asks for a server, choose <strong>{host}</strong>.</p>
+    <div class="inline-copy"><code>{host}</code><button type="button" class="btn small secondary" data-copy-text="{url}">Copy server address</button></div>
+  </section>
+
+  <section class="recovery">
+    <div class="recovery-head"><span class="alert-dot" aria-hidden="true"></span><h2>3. {recovery_heading}</h2></div>
+    <p>{recovery_body}</p>
+    <p class="recovery-warning">{recovery_warning}</p>
+    <label class="ack"><input type="checkbox" id="recovery-ack"> I saved the recovery key in my password manager</label>
+  </section>
+
+  <details class="fine-print">
+    <summary>Privacy and help</summary>
+    <ul>
+      <li>Keep your real name, email, phone number, and photo out of your username and profile.</li>
+      <li><a href="{help}" target="_blank" rel="noreferrer">Help and guide</a></li>
+      <li><a href="https://matrix.org/" target="_blank" rel="noreferrer">What is Matrix?</a></li>
+    </ul>
+  </details>
+
   <div class="actions summary-actions">
-    <a href="/invite/{}?step=form&fresh=1" data-reset-invite-state>Start over</a>
-    <a href="/invite/{}?clear=1" data-clear-invite-state>Clear saved details</a>
+    <a class="secondary" href="/invite/{token}?step=form&fresh=1" data-reset-invite-state>Start over</a>
+    <a class="secondary" href="/invite/{token}?clear=1" data-clear-invite-state>Clear saved details</a>
   </div>
 </div>
-{}"#,
-        summary_mode,
-        encode_minimal(&storage_key),
-        encode_minimal(token),
-        encode_minimal(username_value),
-        encode_minimal(password_value),
-        encode_minimal(&saved_at.map(|value| value.to_string()).unwrap_or_default()),
-        copy::CHECKLIST_TITLE,
-        encode_minimal(username_value),
-        encode_minimal(password_value),
-        copy::RECOVERY_KEY_ITEM,
-        copy::provider_item(&homeserver_display, &config.homeserver_url),
-        copy::CLIENTS_ITEM,
-        copy::PRIVACY_ITEM,
-        encode_minimal(token),
-        encode_minimal(token),
-        onboarding_links(config),
+{script}
+"#,
+        mode = summary_mode,
+        key = encode_minimal(&storage_key),
+        token = encode_minimal(token),
+        username = encode_minimal(username_value),
+        password = encode_minimal(password_value),
+        saved_at = encode_minimal(&saved_at.map(|value| value.to_string()).unwrap_or_default()),
+        eyebrow = copy::SUMMARY_EYEBROW,
+        success = encode_minimal(&config.portal_success_message),
+        username_row = copy::credential_row(
+            "Username",
+            "username",
+            "[data-summary-field=username]",
+            username_value
+        ),
+        password_row = copy::credential_row(
+            "Password",
+            "password",
+            "[data-summary-field=password]",
+            password_value
+        ),
+        server_switch = copy::server_switch(&homeserver_display, &config.homeserver_url),
+        links = onboarding_links(config),
+        host = encode_minimal(&homeserver_display),
+        url = encode_minimal(&config.homeserver_url),
+        recovery_heading = copy::RECOVERY_KEY_HEADING,
+        recovery_body = copy::RECOVERY_KEY_BODY,
+        recovery_warning = copy::RECOVERY_KEY_WARNING,
+        help = encode_minimal(&config.info_website_url),
+        script = summary_state_script(token),
     )
 }
 
@@ -1141,7 +1242,7 @@ fn summary_state_script(token: &str) -> String {
         r#"
 <script>
   (() => {{
-    const block = document.querySelector('[data-summary-key="{}"]');
+    const block = document.querySelector('[data-summary-token="{}"]');
     if (!block) return;
 
     const key = block.dataset.summaryKey;
@@ -1255,43 +1356,36 @@ fn summary_state_script(token: &str) -> String {
 fn onboarding_links(config: &Config) -> String {
     let ios_badge = data_uri("image/svg+xml", LEGACY_IOS_BADGE);
     let android_badge = data_uri("image/svg+xml", LEGACY_ANDROID_BADGE);
-    let fdroid_badge = data_uri("image/png", LEGACY_FDROID_BADGE);
     let client_url = element_client_url(&config.homeserver_url);
     let client_display = client_url.trim_start_matches("https://");
 
     format!(
         r#"
-<div class="badge-links">
+<div class="app-badges">
   <a href="https://apps.apple.com/us/app/element-x-secure-chat-call/id1631335820" target="_blank" rel="noreferrer">
-    <img src="{}" alt="Download Element X for iOS">
+    <img src="{ios}" alt="Download Element X for iOS">
   </a>
   <a href="https://play.google.com/store/apps/details?id=io.element.android.x" target="_blank" rel="noreferrer">
-    <img src="{}" alt="Download Element X for Android">
-  </a>
-  <a href="https://f-droid.org/packages/chat.schildi.android/" target="_blank" rel="noreferrer">
-    <img src="{}" alt="Get SchildiChat on F-Droid">
+    <img src="{android}" alt="Download Element X for Android">
   </a>
 </div>
-<div class="section-title">{}</div>
-<ul class="client-list">
-  <li><a class="client-link" href="{}" target="_blank" rel="noreferrer"><span class="label">Element Web</span><span class="url">{}</span></a></li>
-  <li><a class="client-link" href="https://matrix.org/ecosystem/clients/element/" target="_blank" rel="noreferrer"><span class="label">Element Desktop</span><span class="url">matrix.org/ecosystem/clients/element/</span></a></li>
-  <li><a class="client-link" href="https://matrix.org/ecosystem/clients/" target="_blank" rel="noreferrer"><span class="label">More clients</span><span class="url">matrix.org/ecosystem/clients/</span></a></li>
-</ul>
-<div class="actions">
-  <a href="{}" target="_blank" rel="noreferrer">{}</a>
+<div class="client-list">
+  <a class="client-link" href="{client_url}" target="_blank" rel="noreferrer">
+    <span class="label">Element Web</span><span class="url">{client_display}</span>
+  </a>
+  <a class="client-link" href="https://element.io/download" target="_blank" rel="noreferrer">
+    <span class="label">Element Desktop</span><span class="url">element.io/download</span>
+  </a>
 </div>
-<p class="muted small footer-note"><a class="matrix-link" href="https://matrix.org/" target="_blank" rel="noreferrer">{}</a></p>
+<details class="fine-print">
+  <summary>Other clients</summary>
+  <p><a href="https://matrix.org/ecosystem/clients/" target="_blank" rel="noreferrer">Browse Matrix clients</a>. Element X is the recommended mobile app.</p>
+</details>
 "#,
-        encode_minimal(&ios_badge),
-        encode_minimal(&android_badge),
-        encode_minimal(&fdroid_badge),
-        copy::SECTION_APPS,
-        encode_minimal(&client_url),
-        encode_minimal(client_display),
-        encode_minimal(&config.info_website_url),
-        copy::LINK_HELP_GUIDE,
-        copy::LINK_WHAT_IS_MATRIX,
+        ios = encode_minimal(&ios_badge),
+        android = encode_minimal(&android_badge),
+        client_url = encode_minimal(&client_url),
+        client_display = encode_minimal(client_display),
     )
 }
 
@@ -1389,7 +1483,7 @@ async fn show_invite(
 
             if wants_clear {
                 return page(
-                    &state.config.portal_title,
+                    &invite_page_title(&state.config),
                     &clear_summary_state_page(&token),
                 )
                 .into_response();
@@ -1405,34 +1499,23 @@ async fn show_invite(
                     String::new()
                 };
                 page(
-                    &state.config.portal_title,
+                    &invite_page_title(&state.config),
                     &format!(
-                        r#"
-<div class="card">
-  <h1>{}</h1>
-  <div class="notice success">{}</div>
-  {}
-  {}
-</div>
-{}"#,
-                        encode_minimal(&state.config.portal_title),
-                        encode_minimal(&state.config.portal_success_message),
-                        used_notice,
-                        onboarding_summary(&state.config, &token, None, None, None),
-                        summary_state_script(&token),
+                        "{used_notice}{summary}",
+                        summary = onboarding_summary(&state.config, &token, None, None, None),
                     ),
                 )
                 .into_response()
             } else if show_form && !invite_used {
                 page(
-                    &state.config.portal_title,
+                    &invite_page_title(&state.config),
                     &invite_form_html(&state.config, &token, &message),
                 )
                 .into_response()
             } else {
                 page(
-                    &state.config.portal_title,
-                    &onboarding_intro(&token, &state.config.homeserver_url),
+                    &invite_page_title(&state.config),
+                    &onboarding_intro(&state.config, &token),
                 )
                 .into_response()
             }
@@ -1507,19 +1590,13 @@ async fn redeem_invite(
 
     match redeem_token(state.config.clone(), &token, &form.username, &form.password).await {
         Ok(()) => page(
-            &state.config.portal_title,
-            &format!(
-                r#"<div class="card"><h1>{}</h1><div class="notice success">{}</div>{}{}</div>"#,
-                encode_minimal(&state.config.portal_title),
-                encode_minimal(&state.config.portal_success_message),
-                onboarding_summary(
-                    &state.config,
-                    &token,
-                    Some(form.username.as_str()),
-                    Some(form.password.as_str()),
-                    Some(now_ts()),
-                ),
-                summary_state_script(&token),
+            &invite_page_title(&state.config),
+            &onboarding_summary(
+                &state.config,
+                &token,
+                Some(form.username.as_str()),
+                Some(form.password.as_str()),
+                Some(now_ts()),
             ),
         )
         .into_response(),
@@ -2270,4 +2347,30 @@ fn record_event_tx(
         params![invite_id, token_hash, event_type, now_ts(), actor, details],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    #[test]
+    fn summary_script_targets_the_token_attribute() {
+        let script = summary_state_script("abc123");
+        assert!(
+            script.contains("data-summary-token=\"abc123\""),
+            "script must select the element by token: {script}"
+        );
+        assert!(
+            !script.contains("data-summary-key=\"abc123\""),
+            "data-summary-key is the storage key, not the token"
+        );
+    }
+
+    #[test]
+    fn server_switch_shows_old_and_new_host_and_copy_url() {
+        let html = copy::server_switch("matrix.example.com", "https://matrix.example.com");
+        assert!(html.contains("matrix.org"));
+        assert!(html.contains("https://matrix.example.com"));
+        assert!(html.contains("data-copy-text=\"https://matrix.example.com\""));
+    }
 }

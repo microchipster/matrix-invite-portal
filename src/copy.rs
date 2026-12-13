@@ -8,7 +8,6 @@
 // The Matrix app shows the recovery key after the user signs in. The portal
 // never displays it, so every mention states where and when it appears;
 // otherwise users look for a key in the checklist that will never show up.
-pub(crate) const RECOVERY_KEY_INTRO: &str = "🔑 After you sign in, your Matrix app shows a <strong>Recovery key</strong>. Save it then; without it, your encrypted messages may be unreadable.";
 pub(crate) const RECOVERY_KEY_ITEM: &str = r#"<li class="summary-critical"><strong>Recovery key:</strong> not shown here. Your app shows it after you sign in; save it then. Without it, encrypted messages may be unreadable.</li>"#;
 
 pub(crate) const CHECKLIST_TITLE: &str = "Your account checklist";
@@ -19,10 +18,7 @@ pub(crate) const CLIENTS_ITEM: &str = r#"<li><strong>Clients:</strong> sign in o
 pub(crate) const PRIVACY_ITEM: &str = r#"<li><strong>Privacy:</strong> keep your real name, email, phone number, and other personal details out of your username and profile.</li>"#;
 
 pub(crate) const SECTION_HOMESERVER: &str = "Your homeserver";
-pub(crate) const SECTION_APPS: &str = "Apps and clients";
 pub(crate) const LINK_READ_INTRO_AGAIN: &str = "Read the intro again";
-pub(crate) const LINK_HELP_GUIDE: &str = "❓ Help &amp; guide";
-pub(crate) const LINK_WHAT_IS_MATRIX: &str = "What is Matrix?";
 
 pub(crate) const PASSWORDS_DO_NOT_MATCH: &str = "Passwords do not match.";
 
@@ -51,13 +47,6 @@ pub(crate) fn provider_item(display: &str, copy_value: &str) -> String {
         r#"<li class="summary-provider"><strong>Account provider (homeserver):</strong> <span class="summary-provider-url">{}</span><button type="button" class="summary-copy-button" data-copy-text="{}">📋 Copy address</button></li>"#,
         crate::encode_minimal(display),
         crate::encode_minimal(copy_value)
-    )
-}
-
-pub(crate) fn registering_notice(host: &str) -> String {
-    format!(
-        r#"<div class="notice info">This form creates your Matrix account on <strong>{}</strong>.</div>"#,
-        crate::encode_minimal(host)
     )
 }
 
@@ -102,3 +91,80 @@ pub(crate) const RESET_FAILED_CARD: &str = r#"<div class="card"><h1>Password res
 pub(crate) const LINK_GO_TO_START: &str = "Go to the start page";
 pub(crate) const LINK_BACK_TO_FORM: &str = "Back to the form";
 pub(crate) const LINK_TRY_AGAIN: &str = "Try again";
+
+// ---------------------------------------------------------------------------
+// Invite flow copy. Keep it short: the landing page states what the invite is
+// for, the form only asks for what is needed, and the summary is a numbered
+// checklist rather than a prose wall.
+// ---------------------------------------------------------------------------
+
+pub(crate) const INVITE_EYEBROW: &str = "You're invited";
+pub(crate) const INVITE_TAGLINE: &str =
+    "A private Matrix server for the people in this community. Chat, call, and stay in touch.";
+pub(crate) const INVITE_FACTS: &str = r#"<div class="facts">
+  <div class="fact"><span class="fact-dot"></span><div><strong>Invite only</strong><span>Only people with a link can join.</span></div></div>
+  <div class="fact"><span class="fact-dot"></span><div><strong>Encrypted</strong><span>Messages are end-to-end encrypted.</span></div></div>
+  <div class="fact"><span class="fact-dot"></span><div><strong>Any device</strong><span>Element works on web, desktop, iOS, and Android.</span></div></div>
+</div>"#;
+pub(crate) const INVITE_HOW_IT_WORKS: &str = r#"<ol class="flow-steps">
+  <li><span class="step-num">1</span><div><strong>Create an account</strong><span>Takes about a minute.</span></div></li>
+  <li><span class="step-num">2</span><div><strong>Open Element</strong><span>Choose this server, not matrix.org.</span></div></li>
+  <li><span class="step-num">3</span><div><strong>Save your recovery key</strong><span>Element shows it after you sign in.</span></div></li>
+</ol>"#;
+pub(crate) const INVITE_FINE_PRINT: &str = r#"<details class="fine-print">
+  <summary>Before you start</summary>
+  <ul>
+    <li>No email address or phone number is required.</li>
+    <li>Your username and profile are visible to people on this server. Keep personal details out of them.</li>
+    <li>You can use Element X, Element Web, or another Matrix client.</li>
+  </ul>
+</details>"#;
+
+pub(crate) const FORM_EYEBROW: &str = "Step 2 of 3";
+pub(crate) const SUMMARY_EYEBROW: &str = "Step 3 of 3";
+pub(crate) const RECOVERY_KEY_HEADING: &str = "Save your recovery key";
+pub(crate) const RECOVERY_KEY_BODY: &str =
+    "After you sign in, Element shows a <strong>Recovery key</strong> once. Save it in your password manager before you close the app.";
+pub(crate) const RECOVERY_KEY_WARNING: &str =
+    "Without it, encrypted messages cannot be recovered. We cannot recover the key for you.";
+
+pub(crate) fn server_switch(host: &str, url: &str) -> String {
+    format!(
+        r#"<div class="server-switch" role="note">
+  <div class="switch-kicker">Important: use this server</div>
+  <div class="switch-row">
+    <span class="switch-old">matrix.org</span>
+    <span class="switch-arrow" aria-hidden="true">→</span>
+    <a class="switch-new" href="{}" target="_blank" rel="noreferrer">{}</a>
+    <button type="button" class="btn small secondary" data-copy-text="{}">Copy</button>
+  </div>
+  <p>When Element asks for a server, enter <strong>{}</strong>, not matrix.org.</p>
+</div>"#,
+        crate::encode_minimal(url),
+        crate::encode_minimal(host),
+        crate::encode_minimal(url),
+        crate::encode_minimal(host),
+    )
+}
+
+pub(crate) fn server_note(host: &str, url: &str) -> String {
+    format!(
+        r#"<div class="server-note">
+  <span class="switch-kicker">Your server</span>
+  <a href="{}" target="_blank" rel="noreferrer">{}</a>
+  <span>Element will ask for this address later. It is not matrix.org.</span>
+</div>"#,
+        crate::encode_minimal(url),
+        crate::encode_minimal(host),
+    )
+}
+
+pub(crate) fn credential_row(label: &str, field: &str, copy_target: &str, value: &str) -> String {
+    format!(
+        r#"<div class="credential-row"><span class="credential-label">{}</span><code class="credential-value" data-summary-field="{}">{}</code><button type="button" class="btn small secondary" data-copy-target="{}">Copy</button></div>"#,
+        crate::encode_minimal(label),
+        crate::encode_minimal(field),
+        crate::encode_minimal(value),
+        crate::encode_minimal(copy_target),
+    )
+}

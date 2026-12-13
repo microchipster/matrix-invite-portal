@@ -16,7 +16,7 @@ The playbook's `requirements.yml` installs this role from:
 
 ```yaml
 - src: git+https://github.com/microchipster/matrix-invite-portal.git
-  version: v0.2.0
+  version: v0.2.1
   name: matrix-invite-portal
 ```
 
@@ -31,10 +31,10 @@ ansible-galaxy role install git+https://github.com/microchipster/matrix-invite-p
 The role builds its Docker image from this repository by default.
 
 - `matrix_invite_portal_container_image_self_build: true`
-- `matrix_invite_portal_container_image_self_build_repo_version: v0.2.0`
+- `matrix_invite_portal_container_image_self_build_repo_version: v0.2.1`
 
 Pin both the Ansible role and the image build to the same tag or commit. The
-role default is intentionally `v0.2.0`, not `main`: a moving branch lets the
+role default is intentionally `v0.2.1`, not `main`: a moving branch lets the
 playbook and the image disagree, and Ansible cannot tell that a reinstall is
 needed.
 
@@ -54,6 +54,23 @@ The portal now has a server-rendered admin UI at `/admin`.
   reset link instead; this is deliberate and keeps a database leak from handing
   out live capabilities.
 - The JSON API remains available with `Authorization: Bearer <admin token>`.
+
+## Invite flow UX
+
+The public invite flow is deliberately Element-shaped and short:
+
+- Landing page names the target server, shows Element + Matrix marks, states
+  what the invite is for, and gives one primary action.
+- The form asks only for username/password and says the account lives on this
+  server, not `matrix.org`.
+- The summary is a numbered checklist: credentials, open Element, sign in with
+  the correct server, save the recovery key. Credentials can be copied; the
+  `matrix.org` → real-server switch is a highlighted block with a copy button.
+- Technical detail lives behind a closed "Before you start" / "Privacy and
+  help" disclosure instead of a wall of prose.
+- Returning users recover the saved summary from localStorage. The summary
+  script selects the block by `data-summary-token` (the old selector used the
+  storage key and silently failed).
 
 ## Colour scheme
 
