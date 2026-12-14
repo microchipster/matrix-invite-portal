@@ -70,7 +70,7 @@ pub(crate) const NOTICE_INVITE_NOT_FOUND: &str = "This invite link is not valid.
 pub(crate) const NOTICE_INVITE_USED: &str = "This invite has already been used.";
 pub(crate) const NOTICE_INVITE_BUSY: &str =
     "Someone is already using this invite. Wait a moment and try again.";
-pub(crate) const NOTICE_INVITE_USED_SUMMARY: &str = "This invite has already been used. If your signup summary was saved in this browser, it opens automatically; otherwise, ask for a new invite.";
+pub(crate) const NOTICE_INVITE_USED_SUMMARY: &str = "This invite has already been used. If your signup summary was saved in this tab, it opens automatically; otherwise, ask for a new invite.";
 pub(crate) const NOTICE_LAST_ATTEMPT_FAILED: &str =
     "Your last signup attempt did not finish. Please try again.";
 

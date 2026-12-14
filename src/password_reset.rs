@@ -67,6 +67,7 @@ pub(crate) struct CreatePasswordResetResponse {
 pub(crate) struct PasswordResetListQuery {
     status: Option<String>,
     limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,6 +197,7 @@ pub(crate) async fn list_password_resets(
         &state.config.database_path,
         query.status.as_deref(),
         query.limit.unwrap_or(100),
+        query.offset.unwrap_or(0),
     ) {
         Ok(records) => Json(records).into_response(),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
@@ -564,7 +566,7 @@ fn password_reset_form_html(
     )
 }
 
-fn password_reset_summary_html(
+pub(crate) fn password_reset_summary_html(
     config: &Config,
     token: &str,
     user_id: &str,
@@ -659,7 +661,7 @@ fn password_reset_summary_state_script(token: &str) -> String {
 
     const readSnapshot = () => {{
       const state =
-        parseSnapshot(window.localStorage.getItem(key)) ||
+        parseSnapshot(window.sessionStorage.getItem(key)) ||
         parseSnapshot(window.history.state && window.history.state.matrixInvitePortalSummary);
       if (state && Date.now() - state.saved_at <= maxAgeMs) {{
         return state;
@@ -677,7 +679,7 @@ fn password_reset_summary_state_script(token: &str) -> String {
     }};
 
     const persistSnapshot = (data) => {{
-      window.localStorage.setItem(key, JSON.stringify(data));
+      window.sessionStorage.setItem(key, JSON.stringify(data));
       try {{
         window.history.replaceState({{ matrixInvitePortalSummary: data }}, '', summaryUrl);
       }} catch (_) {{}}
@@ -985,9 +987,11 @@ pub(crate) fn list_password_resets_records(
     database_path: &std::path::Path,
     status: Option<&str>,
     limit: i64,
+    offset: i64,
 ) -> Result<Vec<PasswordResetListRecord>, AppError> {
     let now = now_ts();
     let limit = limit.clamp(1, 500);
+    let offset = offset.max(0);
     let filter = match status.unwrap_or("all") {
         "active" => {
             format!("WHERE revoked_at IS NULL AND redeemed_at IS NULL AND expires_at > {now}")
@@ -1006,7 +1010,7 @@ pub(crate) fn list_password_resets_records(
         FROM password_resets
         {filter}
         ORDER BY created_at DESC
-        LIMIT {limit}
+        LIMIT {limit} OFFSET {offset}
         "#
     );
 
@@ -1083,6 +1087,26 @@ pub(crate) fn revoke_password_reset_record(
         return Err(AppError::NotFound("Password reset not found.".into()));
     }
     Ok(())
+}
+
+pub(crate) fn revoke_all_password_resets_record(
+    database_path: &std::path::Path,
+    _reason: Option<&str>,
+) -> Result<usize, AppError> {
+    let now = now_ts();
+    let conn = open_connection(database_path)?;
+    let updated = conn.execute(
+        r#"
+        UPDATE password_resets
+        SET revoked_at = COALESCE(revoked_at, ?1),
+            claimed_at = NULL,
+            claimed_until = NULL,
+            claimed_by = NULL
+        WHERE revoked_at IS NULL
+        "#,
+        params![now],
+    )?;
+    Ok(updated)
 }
 
 pub(crate) fn migrate_password_resets_schema(_conn: &Connection) -> Result<(), AppError> {

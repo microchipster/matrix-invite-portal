@@ -10,7 +10,7 @@
 //! HTML and calls the same record functions the API uses.
 
 use axum::{
-    extract::{Form, Path as AxumPath, State},
+    extract::{Form, Path as AxumPath, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
@@ -20,7 +20,8 @@ use sha2_hmac::Sha256;
 use subtle::ConstantTimeEq;
 
 use crate::{
-    copy, encode_minimal, html_error, is_authorized, list_invites_records, now_ts, page_admin,
+    copy, encode_minimal, html_error, is_authorized, list_invites_records, now_ts,
+    onboarding_summary, page_admin,
     password_reset::{self, CreatePasswordResetRequest, PasswordResetListRecord},
     rotate_invite_record, AppError, AppState, Config, CreateInviteRequest, InviteRecord,
 };
@@ -55,6 +56,85 @@ pub(crate) struct AdminCreateResetForm {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct AdminActionForm {
     reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct AdminQuery {
+    invite_status: Option<String>,
+    reset_status: Option<String>,
+    invite_page: Option<i64>,
+    reset_page: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct AdminBulkForm {
+    confirm: Option<String>,
+    reason: Option<String>,
+}
+
+const PAGE_SIZE: i64 = 50;
+const INVITE_STATUSES: &[(&str, &str)] = &[
+    ("active", "Active"),
+    ("all", "All"),
+    ("expired", "Expired"),
+    ("revoked", "Revoked"),
+    ("used", "Used"),
+];
+const RESET_STATUSES: &[(&str, &str)] = &[
+    ("active", "Active"),
+    ("all", "All"),
+    ("expired", "Expired"),
+    ("revoked", "Revoked"),
+    ("redeemed", "Redeemed"),
+];
+
+struct AdminView {
+    invite_status: String,
+    reset_status: String,
+    invite_page: i64,
+    reset_page: i64,
+}
+
+impl AdminView {
+    fn from_query(query: &AdminQuery) -> Self {
+        Self {
+            invite_status: clean_status(query.invite_status.as_deref(), INVITE_STATUSES, "active"),
+            reset_status: clean_status(query.reset_status.as_deref(), RESET_STATUSES, "active"),
+            invite_page: clean_page(query.invite_page),
+            reset_page: clean_page(query.reset_page),
+        }
+    }
+
+    fn invite_offset(&self) -> i64 {
+        (self.invite_page - 1) * PAGE_SIZE
+    }
+
+    fn reset_offset(&self) -> i64 {
+        (self.reset_page - 1) * PAGE_SIZE
+    }
+}
+
+fn clean_status(value: Option<&str>, allowed: &[(&str, &str)], default: &str) -> String {
+    value
+        .filter(|value| allowed.iter().any(|(name, _)| name == value))
+        .unwrap_or(default)
+        .to_owned()
+}
+
+fn clean_page(value: Option<i64>) -> i64 {
+    value.unwrap_or(1).clamp(1, 10_000)
+}
+
+fn status_options(selected: &str, allowed: &[(&str, &str)]) -> String {
+    allowed
+        .iter()
+        .map(|(value, label)| {
+            format!(
+                r#"<option value="{value}"{selected}>{label}</option>"#,
+                selected = if *value == selected { " selected" } else { "" },
+            )
+        })
+        .collect()
 }
 
 fn sign_session(config: &Config, issued_at: i64) -> String {
@@ -476,11 +556,52 @@ fn reset_rows(records: &[PasswordResetListRecord], now: i64) -> String {
     )
 }
 
+fn pager(
+    anchor: &str,
+    invite_status: &str,
+    reset_status: &str,
+    invite_page: i64,
+    reset_page: i64,
+    more: bool,
+) -> String {
+    let (page, other_page) = if anchor == "invites" {
+        (invite_page, reset_page)
+    } else {
+        (reset_page, invite_page)
+    };
+    let mut parts = Vec::new();
+    if page > 1 {
+        parts.push(format!(
+            r#"<a class="secondary small" href="/admin?invite_status={invite_status}&reset_status={reset_status}&invite_page={invite_page}&reset_page={reset_page}#{anchor}">Previous</a>"#,
+            invite_page = if anchor == "invites" { page - 1 } else { other_page },
+            reset_page = if anchor == "resets" { page - 1 } else { other_page },
+        ));
+    }
+    if more {
+        parts.push(format!(
+            r#"<a class="secondary small" href="/admin?invite_status={invite_status}&reset_status={reset_status}&invite_page={invite_page}&reset_page={reset_page}#{anchor}">Next</a>"#,
+            invite_page = if anchor == "invites" { page + 1 } else { other_page },
+            reset_page = if anchor == "resets" { page + 1 } else { other_page },
+        ));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="pager"><span class="muted">Page {page}</span> {}</div>"#,
+            parts.join(" ")
+        )
+    }
+}
+
 fn dashboard_html(
     config: &Config,
     invites: &[InviteRecord],
     resets: &[PasswordResetListRecord],
     error: Option<&str>,
+    view: &AdminView,
+    invite_more: bool,
+    reset_more: bool,
 ) -> String {
     let now = now_ts();
     let active_invites = invites
@@ -491,6 +612,42 @@ fn dashboard_html(
         .iter()
         .filter(|record| reset_status(record, now) == "active")
         .count();
+    let invite_filter = format!(
+        r#"<form class="filter-form" method="get" action="/admin#invites">
+  <label for="invite-status">Status</label>
+  <select id="invite-status" name="invite_status">{}</select>
+  <input type="hidden" name="reset_status" value="{}">
+  <button class="secondary small" type="submit">Filter</button>
+</form>"#,
+        status_options(&view.invite_status, INVITE_STATUSES),
+        encode_minimal(&view.reset_status),
+    );
+    let reset_filter = format!(
+        r#"<form class="filter-form" method="get" action="/admin#resets">
+  <label for="reset-status">Status</label>
+  <select id="reset-status" name="reset_status">{}</select>
+  <input type="hidden" name="invite_status" value="{}">
+  <button class="secondary small" type="submit">Filter</button>
+</form>"#,
+        status_options(&view.reset_status, RESET_STATUSES),
+        encode_minimal(&view.invite_status),
+    );
+    let invite_pager = pager(
+        "invites",
+        &view.invite_status,
+        &view.reset_status,
+        view.invite_page,
+        view.reset_page,
+        invite_more,
+    );
+    let reset_pager = pager(
+        "resets",
+        &view.invite_status,
+        &view.reset_status,
+        view.invite_page,
+        view.reset_page,
+        reset_more,
+    );
     let notice = error
         .map(|message| {
             format!(
@@ -504,9 +661,10 @@ fn dashboard_html(
         r#"{nav}
 {notice}
 <div class="admin-grid">
-  <section class="card">
+  <section class="card" id="invites">
     <h2>Invites</h2>
-    <p class="muted">{} active, {} shown. Invite links are stored as hashes only; use <strong>New link</strong> to mint a replacement.</p>
+    {invite_filter}
+    <p class="muted">{} active in this view, {} shown. Invite links are stored as hashes only; use <strong>New link</strong> to mint a replacement.</p>
     <details>
       <summary>Create invite</summary>
       <form method="post" action="/admin/ui/invites">
@@ -522,12 +680,22 @@ fn dashboard_html(
         <button type="submit">Create invite</button>
       </form>
     </details>
+    {invite_pager}
+    <details class="danger-zone">
+      <summary>Revoke every invite</summary>
+      <form method="post" action="/admin/ui/invites/revoke-all">
+        <input type="hidden" name="reason" value="revoked in admin UI">
+        <label><input type="checkbox" name="confirm" value="yes" required> I understand this is terminal.</label>
+        <button class="danger" type="submit">Revoke all invites</button>
+      </form>
+    </details>
     {}
   </section>
 
-  <section class="card">
+  <section class="card" id="resets">
     <h2>Password resets</h2>
-    <p class="muted">{} active, {} shown. Reset links are single-use and hashed at rest.</p>
+    {reset_filter}
+    <p class="muted">{} active in this view, {} shown. Reset links are single-use and hashed at rest.</p>
     <details>
       <summary>Create password reset</summary>
       <form method="post" action="/admin/ui/resets">
@@ -542,9 +710,19 @@ fn dashboard_html(
         <button type="submit">Create reset link</button>
       </form>
     </details>
+    {reset_pager}
+    <details class="danger-zone">
+      <summary>Revoke every reset link</summary>
+      <form method="post" action="/admin/ui/resets/revoke-all">
+        <input type="hidden" name="reason" value="revoked in admin UI">
+        <label><input type="checkbox" name="confirm" value="yes" required> I understand this is terminal.</label>
+        <button class="danger" type="submit">Revoke all reset links</button>
+      </form>
+    </details>
     {}
   </section>
-</div>"#,
+</div>
+<p class="muted"><a href="/admin/preview/invite">Preview invite summary</a> · <a href="/admin/preview/reset">Preview reset summary</a></p>"#,
         active_invites,
         invites.len(),
         config.default_invite_ttl_hours,
@@ -554,32 +732,28 @@ fn dashboard_html(
         config.default_password_reset_ttl_hours,
         reset_rows(resets, now),
         nav = nav(config),
+        invite_filter = invite_filter,
+        reset_filter = reset_filter,
+        invite_pager = invite_pager,
+        reset_pager = reset_pager,
     )
 }
 
-pub(crate) async fn dashboard(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub(crate) async fn dashboard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminQuery>,
+) -> Response {
     if !has_admin_session(&headers, &state.config) {
         return redirect("/admin/login");
     }
 
-    let invites = match list_invites_records(&state.config.database_path, None, 200) {
-        Ok(records) => records,
-        Err(err) => {
-            return no_store(html_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                copy::ERROR_TITLE,
-                &format!(
-                    r#"<div class="card"><h1>{}</h1><p>{}</p></div>"#,
-                    copy::ERROR_TITLE,
-                    encode_minimal(&err.to_string())
-                ),
-            ))
-        }
-    };
-    let resets = match password_reset::list_password_resets_records(
+    let view = AdminView::from_query(&query);
+    let mut invites = match list_invites_records(
         &state.config.database_path,
-        None,
-        200,
+        Some(&view.invite_status),
+        PAGE_SIZE + 1,
+        view.invite_offset(),
     ) {
         Ok(records) => records,
         Err(err) => {
@@ -594,13 +768,45 @@ pub(crate) async fn dashboard(State(state): State<AppState>, headers: HeaderMap)
             ))
         }
     };
+    let invite_more = invites.len() as i64 > PAGE_SIZE;
+    invites.truncate(PAGE_SIZE as usize);
+
+    let mut resets = match password_reset::list_password_resets_records(
+        &state.config.database_path,
+        Some(&view.reset_status),
+        PAGE_SIZE + 1,
+        view.reset_offset(),
+    ) {
+        Ok(records) => records,
+        Err(err) => {
+            return no_store(html_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                copy::ERROR_TITLE,
+                &format!(
+                    r#"<div class="card"><h1>{}</h1><p>{}</p></div>"#,
+                    copy::ERROR_TITLE,
+                    encode_minimal(&err.to_string())
+                ),
+            ))
+        }
+    };
+    let reset_more = resets.len() as i64 > PAGE_SIZE;
+    resets.truncate(PAGE_SIZE as usize);
 
     no_store(
         (
             StatusCode::OK,
             page_admin(
                 "Admin",
-                &dashboard_html(&state.config, &invites, &resets, None),
+                &dashboard_html(
+                    &state.config,
+                    &invites,
+                    &resets,
+                    None,
+                    &view,
+                    invite_more,
+                    reset_more,
+                ),
             ),
         )
             .into_response(),
@@ -1126,4 +1332,132 @@ fn reset_action(
             ),
         )),
     }
+}
+
+pub(crate) async fn revoke_all_invites(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<AdminBulkForm>,
+) -> Response {
+    if let Some(response) = bulk_revoke_guard(&headers, &state.config, &form) {
+        return response;
+    }
+    let reason = form.reason.as_deref().unwrap_or("revoked in admin UI");
+    match crate::revoke_all_invites_record(&state.config.database_path, Some(reason)) {
+        Ok(count) => {
+            page_admin("Invites revoked", &bulk_result_html("invite", count)).into_response()
+        }
+        Err(err) => no_store(html_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            copy::ERROR_TITLE,
+            &admin_error_html("Invites not revoked", &err.to_string()),
+        )),
+    }
+}
+
+pub(crate) async fn revoke_all_resets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<AdminBulkForm>,
+) -> Response {
+    if let Some(response) = bulk_revoke_guard(&headers, &state.config, &form) {
+        return response;
+    }
+    let reason = form.reason.as_deref().unwrap_or("revoked in admin UI");
+    match password_reset::revoke_all_password_resets_record(
+        &state.config.database_path,
+        Some(reason),
+    ) {
+        Ok(count) => page_admin(
+            "Reset links revoked",
+            &bulk_result_html("reset link", count),
+        )
+        .into_response(),
+        Err(err) => no_store(html_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            copy::ERROR_TITLE,
+            &admin_error_html("Reset links not revoked", &err.to_string()),
+        )),
+    }
+}
+
+fn bulk_revoke_guard(
+    headers: &HeaderMap,
+    config: &Config,
+    form: &AdminBulkForm,
+) -> Option<Response> {
+    if !has_admin_session(headers, config) {
+        return Some(redirect("/admin/login"));
+    }
+    if !post_is_same_origin(headers) {
+        return Some(no_store(html_error(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            copy::ERROR_CARD,
+        )));
+    }
+    if form.confirm.as_deref() != Some("yes") {
+        return Some(no_store(
+            (
+                StatusCode::BAD_REQUEST,
+                page_admin(
+                    "Confirm revocation",
+                    &admin_error_html(
+                        "Nothing revoked",
+                        "Tick the confirmation box before revoking every link.",
+                    ),
+                ),
+            )
+                .into_response(),
+        ));
+    }
+    None
+}
+
+fn bulk_result_html(kind: &str, count: usize) -> String {
+    format!(
+        r#"<div class="card"><h1>Revoked</h1><div class="notice success">Revoked {count} {kind}(s).</div><p><a href="/admin">Back to admin</a></p></div>"#,
+        kind = encode_minimal(kind),
+    )
+}
+
+pub(crate) async fn preview_invite(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !has_admin_session(&headers, &state.config) {
+        return redirect("/admin/login");
+    }
+    let preview = onboarding_summary(
+        &state.config,
+        "admin-preview-invite",
+        Some("preview-user"),
+        Some("preview-password"),
+        Some(now_ts()),
+    );
+    page_admin(
+        "Preview invite summary",
+        &format!(
+            r#"<div class="notice">Preview only. Values are fake and no account exists.</div>{preview}<p><a href="/admin">Back to admin</a></p>"#
+        ),
+    )
+    .into_response()
+}
+
+pub(crate) async fn preview_reset(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !has_admin_session(&headers, &state.config) {
+        return redirect("/admin/login");
+    }
+    let preview = password_reset::password_reset_summary_html(
+        &state.config,
+        "admin-preview-reset",
+        "@preview:example.com",
+        Some("preview-password"),
+        Some(now_ts()),
+        true,
+    );
+    page_admin(
+        "Preview reset summary",
+        &format!(
+            r#"<div class="notice">Preview only. Values are fake and no password was changed.</div>{preview}<p><a href="/admin">Back to admin</a></p>"#
+        ),
+    )
+    .into_response()
 }

@@ -121,6 +121,7 @@ struct InvitePageQuery {
 struct ListInvitesQuery {
     status: Option<String>,
     limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -189,6 +190,10 @@ fn build_app(config: Arc<Config>) -> Router {
         )
         .route("/admin/ui/invites", post(admin::create_invite))
         .route(
+            "/admin/ui/invites/revoke-all",
+            post(admin::revoke_all_invites),
+        )
+        .route(
             "/admin/ui/invites/{invite_id}/expire",
             post(admin::expire_invite),
         )
@@ -202,6 +207,10 @@ fn build_app(config: Arc<Config>) -> Router {
         )
         .route("/admin/ui/resets", post(admin::create_reset))
         .route(
+            "/admin/ui/resets/revoke-all",
+            post(admin::revoke_all_resets),
+        )
+        .route(
             "/admin/ui/resets/{reset_id}/expire",
             post(admin::expire_reset),
         )
@@ -209,11 +218,17 @@ fn build_app(config: Arc<Config>) -> Router {
             "/admin/ui/resets/{reset_id}/revoke",
             post(admin::revoke_reset),
         )
+        .route("/admin/preview/invite", get(admin::preview_invite))
+        .route("/admin/preview/reset", get(admin::preview_reset))
         .route(
             "/admin/synapse-health",
             get(password_reset::synapse_admin_health),
         )
         .route("/admin/invites/revoke-all", post(revoke_all_invites))
+        .route(
+            "/admin/password-resets/revoke-all",
+            post(revoke_all_password_resets),
+        )
         .route("/admin/invites/{invite_id}/revoke", post(revoke_invite))
         .route("/admin/invites/{invite_id}/expire", post(expire_invite))
         .route("/admin/invites/{invite_id}/rotate", post(rotate_invite))
@@ -647,7 +662,7 @@ fn page(title: &str, content: &str) -> Html<String> {
     Html(html_document(title, content.to_owned(), "", true))
 }
 
-fn page_admin(title: &str, content: &str) -> Html<String> {
+pub(crate) fn page_admin(title: &str, content: &str) -> Html<String> {
     Html(html_document(title, content.to_owned(), "admin", false))
 }
 
@@ -961,7 +976,7 @@ fn onboarding_intro(config: &Config, token: &str) -> String {
     }};
     const readSnapshot = () => {{
       const state =
-        parseSnapshot(window.localStorage.getItem(summaryKey)) ||
+        parseSnapshot(window.sessionStorage.getItem(summaryKey)) ||
         parseSnapshot(window.history.state && window.history.state.matrixInvitePortalSummary);
       if (state && Date.now() - state.saved_at <= maxAgeMs) {{
         return state;
@@ -973,7 +988,7 @@ fn onboarding_intro(config: &Config, token: &str) -> String {
       if (!state) return false;
 
       try {{
-        window.localStorage.setItem(summaryKey, JSON.stringify(state));
+        window.sessionStorage.setItem(summaryKey, JSON.stringify(state));
           window.history.replaceState({{ matrixInvitePortalSummary: state }}, '', summaryUrl);
       }} catch (_) {{}}
 
@@ -985,8 +1000,8 @@ fn onboarding_intro(config: &Config, token: &str) -> String {
         return;
       }}
 
-      if (window.localStorage.getItem(summaryKey)) {{
-        window.localStorage.removeItem(summaryKey);
+      if (window.sessionStorage.getItem(summaryKey)) {{
+        window.sessionStorage.removeItem(summaryKey);
       }}
     }} catch (_) {{}}
 
@@ -1025,8 +1040,8 @@ fn clear_summary_state_page(token: &str) -> String {
     const summaryKey = 'matrix-invite-portal.summary.' + token;
     const draftKey = 'matrix-invite-portal.draft.' + token;
     try {{
-      window.localStorage.removeItem(summaryKey);
-      window.localStorage.removeItem(draftKey);
+      window.sessionStorage.removeItem(summaryKey);
+      window.sessionStorage.removeItem(draftKey);
       window.history.replaceState(null, '', '/invite/' + token);
     }} catch (_) {{}}
     window.location.replace('/invite/' + token);
@@ -1037,7 +1052,7 @@ fn clear_summary_state_page(token: &str) -> String {
     )
 }
 
-fn onboarding_summary(
+pub(crate) fn onboarding_summary(
     config: &Config,
     token: &str,
     username: Option<&str>,
@@ -1074,7 +1089,7 @@ fn onboarding_summary(
       {username_row}
       {password_row}
     </div>
-    <p class="quiet">Kept in this browser for 48 hours so you can come back to this page.</p>
+    <p class="quiet">Kept in this tab while it stays open (up to 48 hours) so you can come back to this page.</p>
   </section>
 
   {server_switch}
@@ -1183,7 +1198,7 @@ fn draft_state_script(token: &str) -> String {
     }};
     const readSnapshot = () => {{
       const state =
-        parseSnapshot(window.localStorage.getItem(summaryKey)) ||
+        parseSnapshot(window.sessionStorage.getItem(summaryKey)) ||
         parseSnapshot(window.history.state && window.history.state.matrixInvitePortalSummary);
       if (state && Date.now() - state.saved_at <= maxAgeMs) {{
         return state;
@@ -1200,15 +1215,15 @@ fn draft_state_script(token: &str) -> String {
 
     if (fresh) {{
       try {{
-        window.localStorage.removeItem(summaryKey);
-        window.localStorage.removeItem(draftKey);
+        window.sessionStorage.removeItem(summaryKey);
+        window.sessionStorage.removeItem(draftKey);
         }} catch (_) {{}}
     }}
 
     try {{
       const state = readSnapshot();
       if (state) {{
-        window.localStorage.setItem(summaryKey, JSON.stringify(state));
+        window.sessionStorage.setItem(summaryKey, JSON.stringify(state));
           try {{
           window.history.replaceState({{ matrixInvitePortalSummary: state }}, '', summaryUrl);
         }} catch (_) {{}}
@@ -1216,8 +1231,8 @@ fn draft_state_script(token: &str) -> String {
         return;
       }}
 
-      if (window.localStorage.getItem(summaryKey)) {{
-        window.localStorage.removeItem(summaryKey);
+      if (window.sessionStorage.getItem(summaryKey)) {{
+        window.sessionStorage.removeItem(summaryKey);
       }}
     }} catch (_) {{}}
 
@@ -1276,7 +1291,7 @@ fn summary_state_script(token: &str) -> String {
 
     const readSnapshot = () => {{
       const state =
-        parseSnapshot(window.localStorage.getItem(key)) ||
+        parseSnapshot(window.sessionStorage.getItem(key)) ||
         parseSnapshot(window.history.state && window.history.state.matrixInvitePortalSummary);
       if (state && Date.now() - state.saved_at <= maxAgeMs) {{
         return state;
@@ -1290,12 +1305,12 @@ fn summary_state_script(token: &str) -> String {
     }};
 
     const persistSnapshot = (data) => {{
-      window.localStorage.setItem(key, JSON.stringify(data));
+      window.sessionStorage.setItem(key, JSON.stringify(data));
     }};
 
     const clearSnapshot = () => {{
-      window.localStorage.removeItem(key);
-      window.localStorage.removeItem(draftKey);
+      window.sessionStorage.removeItem(key);
+      window.sessionStorage.removeItem(draftKey);
     }};
 
     const restoreSummary = () => {{
@@ -1662,6 +1677,28 @@ async fn create_invite(
     }
 }
 
+async fn revoke_all_password_resets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<RevokeInviteRequest>,
+) -> Response {
+    if !is_authorized(&headers, &state.config.admin_token) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    match password_reset::revoke_all_password_resets_record(
+        &state.config.database_path,
+        request.reason.as_deref(),
+    ) {
+        Ok(revoked_count) => Json(RevokeAllInvitesResponse {
+            status: "revoked".to_owned(),
+            revoked_count,
+        })
+        .into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
 async fn list_invites(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1675,6 +1712,7 @@ async fn list_invites(
         &state.config.database_path,
         query.status.as_deref(),
         query.limit.unwrap_or(100),
+        query.offset.unwrap_or(0),
     ) {
         Ok(records) => Json(records).into_response(),
         Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
@@ -1867,9 +1905,11 @@ fn list_invites_records(
     database_path: &Path,
     status: Option<&str>,
     limit: i64,
+    offset: i64,
 ) -> Result<Vec<InviteRecord>, AppError> {
     let now = now_ts();
     let limit = limit.clamp(1, 500);
+    let offset = offset.max(0);
     let filter = match status.unwrap_or("all") {
         "active" => format!(
             "WHERE revoked_at IS NULL AND expires_at > {now} AND (use_limit = 0 OR use_count < use_limit)"
@@ -1889,7 +1929,7 @@ fn list_invites_records(
         FROM invites
         {filter}
         ORDER BY created_at DESC
-        LIMIT {limit}
+        LIMIT {limit} OFFSET {offset}
         "#
     );
 
@@ -2510,6 +2550,10 @@ mod credential_storage_tests {
             clear_summary_state_page("token"),
         ] {
             assert!(!page.contains("window.name"), "credential leak in {page}");
+            assert!(
+                !page.contains("localStorage"),
+                "credential persistence in {page}"
+            );
         }
     }
 }
@@ -2578,6 +2622,45 @@ mod api_tests {
             .to_bytes();
         let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, headers, value)
+    }
+
+    async fn raw(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(Body::from(body.to_owned())).expect("request");
+        let response = app.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
+    async fn call_form(
+        app: &Router,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut all = vec![("content-type", "application/x-www-form-urlencoded")];
+        all.extend_from_slice(headers);
+        raw(app, "POST", uri, &all, body).await
     }
 
     fn token_from_url(url: &str) -> String {
@@ -2846,5 +2929,226 @@ mod api_tests {
             .to_str()
             .expect("csp")
             .contains("default-src 'none'"));
+    }
+    #[tokio::test]
+    async fn admin_filters_previews_and_bulk_reset_revoke() {
+        let (_dir, app) = app();
+        let auth = "Bearer test-admin-token";
+
+        let (_, _, created_active) = call(
+            &app,
+            "POST",
+            "/admin/invites",
+            Some("test-admin-token"),
+            &json!({"created_by":"api-test","note":"active one","expires_in_hours":24}),
+        )
+        .await;
+        let active_id = created_active["invite_id"].as_str().expect("active id");
+
+        let (_, _, created_expired) = call(
+            &app,
+            "POST",
+            "/admin/invites",
+            Some("test-admin-token"),
+            &json!({"created_by":"api-test","note":"expired one","expires_in_hours":24}),
+        )
+        .await;
+        let expired_id = created_expired["invite_id"].as_str().expect("expired id");
+        call(
+            &app,
+            "POST",
+            &format!("/admin/invites/{expired_id}/expire"),
+            Some("test-admin-token"),
+            &json!({"reason":"test"}),
+        )
+        .await;
+
+        let (status, _, active_html) = raw(
+            &app,
+            "GET",
+            "/admin?invite_status=active",
+            &[("authorization", auth)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(active_html.contains(active_id), "{active_html}");
+        assert!(!active_html.contains(expired_id), "{active_html}");
+        assert!(active_html.contains("filter-form"));
+        assert!(active_html.contains("Preview invite summary"));
+
+        let (status, _, expired_html) = raw(
+            &app,
+            "GET",
+            "/admin?invite_status=expired",
+            &[("authorization", auth)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(expired_html.contains(expired_id), "{expired_html}");
+        assert!(!expired_html.contains(active_id), "{expired_html}");
+
+        let (status, _, preview) = raw(
+            &app,
+            "GET",
+            "/admin/preview/invite",
+            &[("authorization", auth)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(preview.contains("preview-user"), "{preview}");
+        assert!(preview.contains("Preview only"), "{preview}");
+
+        let (status, _, reset_preview) = raw(
+            &app,
+            "GET",
+            "/admin/preview/reset",
+            &[("authorization", auth)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            reset_preview.contains("@preview:example.com"),
+            "{reset_preview}"
+        );
+
+        let (_, _, reset) = call(
+            &app,
+            "POST",
+            "/admin/password-resets",
+            Some("test-admin-token"),
+            &json!({"created_by":"api-test","user_id":"@alice:example.com"}),
+        )
+        .await;
+        assert!(reset["reset_id"].is_string());
+
+        let (status, _, body) = call(
+            &app,
+            "POST",
+            "/admin/password-resets/revoke-all",
+            Some("test-admin-token"),
+            &json!({"reason":"test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["revoked_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn admin_cookie_login_and_cross_site_guard() {
+        let (_dir, app) = app();
+
+        let (status, _, _) = raw(&app, "GET", "/admin", &[], "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        let (status, headers, _) = call_form(
+            &app,
+            "/admin/login",
+            &[("sec-fetch-site", "same-origin")],
+            "token=test-admin-token",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let cookie = headers
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .expect("set-cookie");
+        assert!(cookie.contains("portal_admin="), "{cookie}");
+        assert!(cookie.contains("HttpOnly"), "{cookie}");
+        let cookie = cookie.split(';').next().expect("cookie pair");
+
+        let (status, _, dashboard) = raw(&app, "GET", "/admin", &[("cookie", cookie)], "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(dashboard.contains("Invites"), "{dashboard}");
+
+        let (status, _, _) = call_form(
+            &app,
+            "/admin/ui/invites",
+            &[("cookie", cookie), ("sec-fetch-site", "cross-site")],
+            "created_by=evil&use_limit=1&expires_in_hours=1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn admin_bulk_ui_requires_confirmation_and_revokes() {
+        let (_dir, app) = app();
+        call(
+            &app,
+            "POST",
+            "/admin/invites",
+            Some("test-admin-token"),
+            &json!({"created_by":"api-test","expires_in_hours":24}),
+        )
+        .await;
+
+        let (status, _, _) = call_form(
+            &app,
+            "/admin/ui/invites/revoke-all",
+            &[
+                ("authorization", "Bearer test-admin-token"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            "reason=test",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _, body) = call_form(
+            &app,
+            "/admin/ui/invites/revoke-all",
+            &[
+                ("authorization", "Bearer test-admin-token"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            "reason=test&confirm=yes",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Revoked 1 invite"), "{body}");
+    }
+    #[tokio::test]
+    async fn admin_paginates_invites_without_loading_everything() {
+        let (_dir, app) = app();
+        for _ in 0..51 {
+            let (status, _, _) = call(
+                &app,
+                "POST",
+                "/admin/invites",
+                Some("test-admin-token"),
+                &json!({"created_by":"api-test","expires_in_hours":24}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+
+        let (status, _, first) = raw(
+            &app,
+            "GET",
+            "/admin?invite_status=active",
+            &[("authorization", "Bearer test-admin-token")],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(first.contains("Page 1"), "{first}");
+        assert!(first.contains("Next"), "{first}");
+
+        let (status, _, second) = raw(
+            &app,
+            "GET",
+            "/admin?invite_status=active&invite_page=2",
+            &[("authorization", "Bearer test-admin-token")],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(second.contains("Page 2"), "{second}");
+        assert!(second.contains("Previous"), "{second}");
+        assert!(!second.contains(">Next<"), "{second}");
     }
 }
