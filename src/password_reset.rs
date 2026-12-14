@@ -572,10 +572,13 @@ fn password_reset_summary_html(
     saved_at: Option<i64>,
     logout_devices: bool,
 ) -> String {
+    let devices_note_logged_out =
+        "All other sessions and devices were logged out when your password changed.";
+    let devices_note_kept = "Your other sessions and devices are still signed in.";
     let devices_note = if logout_devices {
-        "All other sessions and devices were logged out when your password changed."
+        devices_note_logged_out
     } else {
-        "Your other sessions and devices are still signed in."
+        devices_note_kept
     };
     let password = password.unwrap_or("");
     let saved_at = saved_at.unwrap_or_default();
@@ -589,7 +592,7 @@ fn password_reset_summary_html(
     <li><strong>Password:</strong> <span data-summary-field="password">{}</span></li>
     {}
     {}
-    <li><strong>Sessions:</strong> {}</li>
+    <li><strong>Sessions:</strong> <span data-summary-field="sessions" data-sessions-logged-out="{}" data-sessions-kept="{}">{}</span></li>
     {}
     {}
   </ul>
@@ -612,6 +615,8 @@ fn password_reset_summary_html(
             &homeserver_url_host(&config.homeserver_url),
             &config.homeserver_url
         ),
+        encode_minimal(devices_note_logged_out),
+        encode_minimal(devices_note_kept),
         encode_minimal(devices_note),
         copy::CLIENTS_ITEM,
         copy::PRIVACY_ITEM,
@@ -632,6 +637,7 @@ fn password_reset_summary_state_script(token: &str) -> String {
     const token = block.dataset.summaryToken;
     const summaryUrl = '/reset/' + token + '?step=summary';
     const passwordField = block.querySelector('[data-summary-field="password"]');
+    const sessionsField = block.querySelector('[data-summary-field="sessions"]');
     const maxAgeMs = {} * 1000;
 
     const parseSnapshot = (raw) => {{
@@ -663,6 +669,11 @@ fn password_reset_summary_state_script(token: &str) -> String {
 
     const writeState = (data) => {{
       if (passwordField) passwordField.textContent = data.password || '';
+      if (sessionsField) {{
+        sessionsField.textContent = data.logout_devices
+          ? sessionsField.dataset.sessionsLoggedOut
+          : sessionsField.dataset.sessionsKept;
+      }}
     }};
 
     const persistSnapshot = (data) => {{
@@ -1118,5 +1129,6 @@ mod tests {
         assert!(script.contains("data-summary-token=\"reset-token\""));
         assert!(!script.contains("data-summary-key=\"reset-token\""));
         assert!(!script.contains("window.name"));
+        assert!(script.contains("sessionsField"));
     }
 }
