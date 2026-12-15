@@ -98,54 +98,44 @@ pub(crate) const LINK_TRY_AGAIN: &str = "Try again";
 // checklist rather than a prose wall.
 // ---------------------------------------------------------------------------
 
-pub(crate) const INVITE_EYEBROW: &str = "You're invited";
-pub(crate) const INVITE_TAGLINE: &str =
-    "A private Matrix server for this community. Chat and stay in touch.";
-pub(crate) const INVITE_FACTS: &str = r#"<div class="facts">
-  <div class="fact"><span class="fact-dot"></span><div><strong>Invite only</strong><span>Only people with a link can join.</span></div></div>
-  <div class="fact"><span class="fact-dot"></span><div><strong>Encrypted</strong><span>Private chats can be end-to-end encrypted.</span></div></div>
-  <div class="fact"><span class="fact-dot"></span><div><strong>Any device</strong><span>Element works on web, desktop, iOS, and Android.</span></div></div>
-</div>"#;
-pub(crate) const INVITE_HOW_IT_WORKS: &str = r#"<ol class="flow-steps">
-  <li><span class="step-num">1</span><div><strong>Create an account</strong><span>Takes about a minute.</span></div></li>
-  <li><span class="step-num">2</span><div><strong>Open Element</strong><span>Choose this server, not matrix.org.</span></div></li>
-  <li><span class="step-num">3</span><div><strong>Save your recovery key</strong><span>Element shows it after you sign in.</span></div></li>
+pub(crate) const INVITE_LEDE: &str =
+    "Chat with this group on our own Matrix server, not matrix.org.";
+
+// Three words per step. The detail lives on the summary page, so the landing
+// page only has to make the shape of the job obvious.
+pub(crate) const INVITE_STEPS: &str = r#"<ol class="steps">
+  <li>Create account</li>
+  <li>Get Element X</li>
+  <li>Save recovery key</li>
 </ol>"#;
+
 pub(crate) const INVITE_FINE_PRINT: &str = r#"<details class="fine-print">
   <summary>Before you start</summary>
   <ul>
-    <li>No email address or phone number is required.</li>
-    <li>Your username and profile are visible to people on this server. Keep personal details out of them.</li>
-    <li>You can use Element X, Element Web, or another Matrix client.</li>
+    <li>No email address or phone number is needed.</li>
+    <li>Your username and profile are public on this server. Leave out your real name.</li>
   </ul>
 </details>"#;
 
-pub(crate) const FORM_EYEBROW: &str = "Step 2 of 3";
-pub(crate) const SUMMARY_EYEBROW: &str = "Step 3 of 3";
+pub(crate) const FORM_EYEBROW: &str = "Step 1 of 3";
+pub(crate) const SUMMARY_EYEBROW: &str = "Steps 2 and 3";
+
+pub(crate) const ELEMENT_X_HEADING: &str = "Get Element X and sign in";
+pub(crate) const ELEMENT_X_LEAD: &str =
+    "Recommended. Pick your platform, then sign in with the details below.";
+
+pub(crate) const SIGN_IN_HEADING: &str = "Your sign-in details";
+pub(crate) const SERVER_LABEL: &str = "Server";
+pub(crate) const SERVER_WARNING: &str = "Not matrix.org. If your app already has one, change it.";
+
 pub(crate) const RECOVERY_KEY_HEADING: &str = "Save your recovery key";
 pub(crate) const RECOVERY_KEY_BODY: &str =
-    "After you sign in, accept Element&rsquo;s offer to set up a <strong>Recovery key</strong>, then save that key in your password manager before you close the app.";
+    "Element X offers to set up a <strong>recovery key</strong> after you sign in. Save it in your password manager.";
 pub(crate) const RECOVERY_KEY_WARNING: &str =
-    "Without it, encrypted messages cannot be recovered. We cannot recover the key for you.";
+    "Skip it and encrypted messages can be lost, even by us.";
 
-pub(crate) fn server_switch(host: &str, url: &str) -> String {
-    format!(
-        r#"<div class="server-switch" role="note">
-  <div class="switch-kicker">Important: use this server</div>
-  <div class="switch-row">
-    <span class="switch-old">matrix.org</span>
-    <span class="switch-arrow" aria-hidden="true">→</span>
-    <a class="switch-new" href="{}" target="_blank" rel="noreferrer">{}</a>
-    <button type="button" class="btn small secondary" data-copy-text="{}">Copy</button>
-  </div>
-  <p>When Element asks for a server, enter <strong>{}</strong>, not matrix.org.</p>
-</div>"#,
-        crate::encode_minimal(url),
-        crate::encode_minimal(host),
-        crate::encode_minimal(url),
-        crate::encode_minimal(host),
-    )
-}
+pub(crate) const PRIVACY_NOTE: &str =
+    "Keep your real name, email address, phone number, and photo out of your profile.";
 
 pub(crate) fn server_note(host: &str, url: &str) -> String {
     format!(

@@ -16,7 +16,7 @@ The playbook's `requirements.yml` installs this role from:
 
 ```yaml
 - src: git+https://github.com/microchipster/matrix-invite-portal.git
-  version: v0.2.6
+  version: v0.2.7
   name: matrix-invite-portal
 ```
 
@@ -31,10 +31,10 @@ ansible-galaxy role install git+https://github.com/microchipster/matrix-invite-p
 The role builds its Docker image from this repository by default.
 
 - `matrix_invite_portal_container_image_self_build: true`
-- `matrix_invite_portal_container_image_self_build_repo_version: v0.2.6`
+- `matrix_invite_portal_container_image_self_build_repo_version: v0.2.7`
 
 Pin both the Ansible role and the image build to the same tag or commit. The
-role default is intentionally `v0.2.6`, not `main`: a moving branch lets the
+role default is intentionally `v0.2.7`, not `main`: a moving branch lets the
 playbook and the image disagree, and Ansible cannot tell that a reinstall is
 needed.
 
@@ -57,22 +57,29 @@ The portal now has a server-rendered admin UI at `/admin`.
 
 ## Invite flow UX
 
-The public invite flow is deliberately Element-shaped and short:
+The portal invites people to **Matrix**, not to a particular app. Element X is
+recommended and every platform gets its own row (App Store, Google Play,
+desktop download, or a browser link to this server).
 
-- Landing page names the target server, shows Element + Matrix marks, states
-  what the invite is for, and gives one primary action.
-- The form asks only for username/password and says the account lives on this
-  server, not `matrix.org`.
-- The summary is a numbered checklist: credentials, open Element, sign in with
-  the correct server, save the recovery key. Credentials can be copied; the
-  `matrix.org` → real-server switch is a highlighted block with a copy button.
-- Technical detail lives behind a closed "Before you start" / "Privacy and
-  help" disclosure instead of a wall of prose.
-- Returning users recover the saved summary from tab-scoped sessionStorage.
-  The summary script selects the block by `data-summary-token` (the old selector
-  used the storage key and silently failed). Credentials and draft state are
-  never written to `window.name`: it survives cross-origin navigation and is
-  readable by any site opened in the same tab.
+Three steps, three words each, used identically everywhere:
+
+1. Create account
+2. Get Element X
+3. Save recovery key
+
+- The landing page is a heading, one sentence, one button, and the three-step
+  row. The server host appears once, in the heading.
+- The form is one card. It names the server, says `matrix.org` is wrong, and
+  asks only for username and password.
+- The summary is two cards. Card 2 lists platforms, then the credentials, then
+  the server as one inline copyable field with the `matrix.org` warning. Card 3
+  is the recovery key with an acknowledgement checkbox.
+- Detail lives behind a single "Before you start" disclosure, not a fact grid.
+- The Matrix mark is a square SVG with a `viewBox`, so it scales instead of
+  clipping in a fixed box.
+- Returning users recover the saved summary from tab-scoped `sessionStorage`.
+  The summary script selects the block by `data-summary-token`. Credentials and
+  draft state never use `window.name`.
 
 ## Colour scheme
 

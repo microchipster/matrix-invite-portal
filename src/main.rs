@@ -14,10 +14,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-    Engine as _,
-};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
 use htmlescape::encode_minimal;
 use rand::{rng, RngExt};
@@ -40,9 +37,6 @@ type HmacSha1 = Hmac<Sha1>;
 struct AppState {
     config: Arc<Config>,
 }
-
-const LEGACY_IOS_BADGE: &[u8] = include_bytes!("../assets/App-store-US-alt.svg");
-const LEGACY_ANDROID_BADGE: &[u8] = include_bytes!("../assets/Google-Play-US.svg");
 
 #[derive(Debug, Clone)]
 struct Config {
@@ -541,19 +535,14 @@ fn validate_password(password: &str) -> Result<(), String> {
 }
 
 const PORTAL_CSS: &str = include_str!("../assets/portal.css");
-const ELEMENT_MARK: &str = include_str!("../assets/element.svg");
-const MATRIX_MARK: &str = include_str!("../assets/matrix-logo.svg");
+const MATRIX_MARK: &str = include_str!("../assets/matrix-mark.svg");
 
 fn site_brand() -> String {
     format!(
-        r#"<header class="site-brand" aria-label="Element on Matrix">
-  <span class="brand-mark brand-element" aria-hidden="true">{}</span>
-  <span class="brand-word">Element</span>
-  <span class="brand-on">on</span>
-  <span class="brand-mark brand-matrix" aria-hidden="true">{}</span>
+        r#"<header class="site-brand">
+  <span class="brand-mark brand-matrix" aria-hidden="true">{MATRIX_MARK}</span>
   <span class="brand-word">Matrix</span>
-</header>"#,
-        ELEMENT_MARK, MATRIX_MARK
+</header>"#
     )
 }
 
@@ -653,7 +642,7 @@ fn html_document(title: &str, body: String, body_class: &str, include_copy_js: b
 
 fn invite_page_title(config: &Config) -> String {
     format!(
-        "Join {} · Element",
+        "Join {} · Matrix",
         homeserver_url_host(&config.homeserver_url)
     )
 }
@@ -871,25 +860,23 @@ async fn provision_user_via_synapse_registration_shared_secret(
     )))
 }
 
-fn data_uri(mime_type: &str, bytes: &[u8]) -> String {
-    format!("data:{};base64,{}", mime_type, STANDARD.encode(bytes))
-}
-
 fn invite_form_html(config: &Config, token: &str, notice_html: &str) -> String {
     let homeserver_host = homeserver_url_host(&config.homeserver_url);
     format!(
         r#"
 <div class="invite-shell">
-  <nav class="steps" aria-label="Signup progress">
-    <span class="step is-done"><span class="step-num">1</span>Welcome</span>
-    <span class="step is-current"><span class="step-num">2</span>Account</span>
-    <span class="step"><span class="step-num">3</span>Connect</span>
+  <nav aria-label="Signup progress">
+    <ol class="steps">
+      <li class="is-current">Create account</li>
+      <li>Get Element X</li>
+      <li>Save recovery key</li>
+    </ol>
   </nav>
 
   <div class="card" data-invite-form-key="{key}" data-invite-form-token="{token}">
     <p class="eyebrow">{eyebrow}</p>
     <h1>Create your account</h1>
-    <p class="lede">Choose a username and password. Your account lives on this server.</p>
+    <p class="lede">Pick a username and password. The account lives on this server.</p>
     {server_note}
     {notice}
     <form method="post" autocomplete="off">
@@ -931,22 +918,13 @@ fn onboarding_intro(config: &Config, token: &str) -> String {
         r#"
 <div class="invite-shell">
   <section class="hero card">
-    <p class="eyebrow">{eyebrow}</p>
     <h1>Join <span class="hero-host">{host}</span></h1>
-    <p class="lede">{tagline}</p>
-    <div class="server-chip">
-      <span class="brand-mark brand-matrix" aria-hidden="true">{matrix_logo}</span>
-      <span class="server-chip-label">Matrix server</span>
-      <a class="server-chip-host" href="{url}" target="_blank" rel="noreferrer">{host}</a>
-      <button type="button" class="btn small secondary" data-copy-text="{url}">Copy</button>
-    </div>
+    <p class="lede">{lede}</p>
     <a class="button btn-block" href="/invite/{token}?step=form">Create your account</a>
-    <p class="meta">Invite only · Takes about a minute</p>
+    <p class="meta">About a minute · no email needed</p>
   </section>
 
-  {how}
-
-  {facts}
+  {steps}
 
   {fine_print}
 
@@ -989,7 +967,7 @@ fn onboarding_intro(config: &Config, token: &str) -> String {
 
       try {{
         window.sessionStorage.setItem(summaryKey, JSON.stringify(state));
-          window.history.replaceState({{ matrixInvitePortalSummary: state }}, '', summaryUrl);
+        window.history.replaceState({{ matrixInvitePortalSummary: state }}, '', summaryUrl);
       }} catch (_) {{}}
 
       window.location.replace(summaryUrl);
@@ -1009,14 +987,10 @@ fn onboarding_intro(config: &Config, token: &str) -> String {
   }})();
 </script>
 "#,
-        eyebrow = copy::INVITE_EYEBROW,
         host = encode_minimal(&homeserver_host),
-        tagline = copy::INVITE_TAGLINE,
-        matrix_logo = MATRIX_MARK,
-        url = encode_minimal(&config.homeserver_url),
+        lede = copy::INVITE_LEDE,
         token = encode_minimal(token),
-        how = copy::INVITE_HOW_IT_WORKS,
-        facts = copy::INVITE_FACTS,
+        steps = copy::INVITE_STEPS,
         fine_print = copy::INVITE_FINE_PRINT,
         info = encode_minimal(&config.info_website_url),
         storage_key = encode_minimal(&summary_storage_key(token)),
@@ -1077,50 +1051,37 @@ pub(crate) fn onboarding_summary(
      data-summary-username="{username}"
      data-summary-password="{password}"
      data-summary-saved-at="{saved_at}">
-  <div class="summary-hero card">
+  <section class="card summary-hero">
     <p class="eyebrow">{eyebrow}</p>
-    <h1>Your account is ready</h1>
+    <h1>Account created</h1>
     <p class="lede">{success}</p>
-  </div>
+  </section>
 
   <section class="card">
-    <div class="card-head"><h2>Your sign-in details</h2><span class="pill">Save these</span></div>
+    <div class="recovery-head"><span class="recovery-num">2</span><h2>{element_heading}</h2></div>
+    <p class="card-lead">{element_lead}</p>
+    {links}
+    <p class="sub-head">{sign_in_heading}</p>
     <div class="credentials">
       {username_row}
       {password_row}
     </div>
-    <p class="quiet">Kept in this tab while it stays open (up to 48 hours) so you can come back to this page.</p>
+    <div class="server-box">
+      <span class="server-box-label">{server_label}</span>
+      <a class="server-box-host" href="{url}" target="_blank" rel="noreferrer">{host}</a>
+      <button type="button" class="btn small secondary" data-copy-text="{url}">Copy</button>
+    </div>
+    <p class="server-warning">{server_warning}</p>
   </section>
 
-  {server_switch}
-
-  <section class="card">
-    <div class="card-head"><h2>1. Open Element</h2><span class="pill">Recommended</span></div>
-    <p>Install Element X, or use Element Web in your browser.</p>
-    {links}
-  </section>
-
-  <section class="card">
-    <h2>2. Sign in</h2>
-    <p>Use the username and password above. When Element asks for a server, choose <strong>{host}</strong>.</p>
-    <div class="inline-copy"><code>{host}</code><button type="button" class="btn small secondary" data-copy-text="{url}">Copy server address</button></div>
-  </section>
-
-  <section class="recovery">
-    <div class="recovery-head"><span class="alert-dot" aria-hidden="true"></span><h2>3. {recovery_heading}</h2></div>
+  <section class="recovery card">
+    <div class="recovery-head"><span class="recovery-num">3</span><h2>{recovery_heading}</h2></div>
     <p>{recovery_body}</p>
     <p class="recovery-warning">{recovery_warning}</p>
-    <label class="ack"><input type="checkbox" id="recovery-ack"> I saved the recovery key in my password manager</label>
+    <label class="ack"><input type="checkbox" id="recovery-ack"> I saved it</label>
   </section>
 
-  <details class="fine-print">
-    <summary>Privacy and help</summary>
-    <ul>
-      <li>Keep your real name, email, phone number, and photo out of your username and profile.</li>
-      <li><a href="{help}" target="_blank" rel="noreferrer">Help and guide</a></li>
-      <li><a href="https://matrix.org/" target="_blank" rel="noreferrer">What is Matrix?</a></li>
-    </ul>
-  </details>
+  <p class="quiet">{privacy} <a href="{help}" target="_blank" rel="noreferrer">Help</a></p>
 
   <div class="actions summary-actions">
     <a class="secondary" href="/invite/{token}?step=form&fresh=1" data-reset-invite-state>Start over</a>
@@ -1137,6 +1098,7 @@ pub(crate) fn onboarding_summary(
         saved_at = encode_minimal(&saved_at.map(|value| value.to_string()).unwrap_or_default()),
         eyebrow = copy::SUMMARY_EYEBROW,
         success = encode_minimal(&config.portal_success_message),
+        sign_in_heading = copy::SIGN_IN_HEADING,
         username_row = copy::credential_row(
             "Username",
             "username",
@@ -1149,13 +1111,17 @@ pub(crate) fn onboarding_summary(
             "[data-summary-field=password]",
             password_value
         ),
-        server_switch = copy::server_switch(&homeserver_display, &config.homeserver_url),
+        server_label = copy::SERVER_LABEL,
+        server_warning = copy::SERVER_WARNING,
+        element_heading = copy::ELEMENT_X_HEADING,
+        element_lead = copy::ELEMENT_X_LEAD,
         links = onboarding_links(config),
         host = encode_minimal(&homeserver_display),
         url = encode_minimal(&config.homeserver_url),
         recovery_heading = copy::RECOVERY_KEY_HEADING,
         recovery_body = copy::RECOVERY_KEY_BODY,
         recovery_warning = copy::RECOVERY_KEY_WARNING,
+        privacy = copy::PRIVACY_NOTE,
         help = encode_minimal(&config.info_website_url),
         script = summary_state_script(token),
     )
@@ -1368,38 +1334,18 @@ fn summary_state_script(token: &str) -> String {
 }
 
 fn onboarding_links(config: &Config) -> String {
-    let ios_badge = data_uri("image/svg+xml", LEGACY_IOS_BADGE);
-    let android_badge = data_uri("image/svg+xml", LEGACY_ANDROID_BADGE);
     let client_url = element_client_url(&config.homeserver_url);
-    let client_display = client_url.trim_start_matches("https://");
 
+    // Every platform is a row, so nobody has to work out that "Element" means
+    // "install an app". The browser row needs no install, so it says so.
     format!(
-        r#"
-<div class="app-badges">
-  <a href="https://apps.apple.com/us/app/element-x-secure-chat-call/id1631335820" target="_blank" rel="noreferrer">
-    <img src="{ios}" alt="Download Element X for iOS">
-  </a>
-  <a href="https://play.google.com/store/apps/details?id=io.element.android.x" target="_blank" rel="noreferrer">
-    <img src="{android}" alt="Download Element X for Android">
-  </a>
-</div>
-<div class="client-list">
-  <a class="client-link" href="{client_url}" target="_blank" rel="noreferrer">
-    <span class="label">Element Web</span><span class="url">{client_display}</span>
-  </a>
-  <a class="client-link" href="https://element.io/download" target="_blank" rel="noreferrer">
-    <span class="label">Element Desktop</span><span class="url">element.io/download</span>
-  </a>
-</div>
-<details class="fine-print">
-  <summary>Other clients</summary>
-  <p><a href="https://matrix.org/ecosystem/clients/" target="_blank" rel="noreferrer">Browse Matrix clients</a>. Element X is the recommended mobile app.</p>
-</details>
-"#,
-        ios = encode_minimal(&ios_badge),
-        android = encode_minimal(&android_badge),
+        r#"<ul class="platforms">
+  <li><span class="platform">iPhone, iPad</span><a href="https://apps.apple.com/us/app/element-x-secure-chat-call/id1631335820" target="_blank" rel="noreferrer">App Store</a></li>
+  <li><span class="platform">Android</span><a href="https://play.google.com/store/apps/details?id=io.element.android.x" target="_blank" rel="noreferrer">Google Play</a></li>
+  <li><span class="platform">Computer</span><a href="https://element.io/download" target="_blank" rel="noreferrer">Download</a></li>
+  <li><span class="platform">Browser</span><a href="{client_url}" target="_blank" rel="noreferrer">Open on this server</a></li>
+</ul>"#,
         client_url = encode_minimal(&client_url),
-        client_display = encode_minimal(client_display),
     )
 }
 
@@ -2406,11 +2352,36 @@ mod ui_tests {
     }
 
     #[test]
-    fn server_switch_shows_old_and_new_host_and_copy_url() {
-        let html = copy::server_switch("matrix.example.com", "https://matrix.example.com");
-        assert!(html.contains("matrix.org"));
-        assert!(html.contains("https://matrix.example.com"));
+    fn page_brand_is_matrix_only_and_the_mark_scales() {
+        let html = page("Join", &onboarding_intro(&test_config(), "t")).0;
+        assert!(html.contains("brand-word\">Matrix"));
+        assert!(!html.contains("brand-word\">Element"));
+        assert!(
+            html.contains("viewBox=\"0 0 100 100\""),
+            "square mark needs a viewBox"
+        );
+    }
+
+    #[test]
+    fn titles_name_matrix_not_element() {
+        let config = test_config();
+        assert_eq!(
+            invite_page_title(&config),
+            "Join matrix.example.com · Matrix"
+        );
+    }
+
+    #[test]
+    fn summary_marks_the_server_and_warns_about_matrix_org() {
+        let html = onboarding_summary(&test_config(), "t", Some("u"), Some("p"), Some(1));
+        assert!(html.contains("server-box"));
         assert!(html.contains("data-copy-text=\"https://matrix.example.com\""));
+        assert!(html.contains(copy::SERVER_WARNING));
+        assert!(copy::SERVER_WARNING.contains("matrix.org"));
+    }
+
+    fn test_config() -> Config {
+        crate::invite_flow_tests::config()
     }
 }
 
@@ -2418,7 +2389,7 @@ mod ui_tests {
 mod invite_flow_tests {
     use super::*;
 
-    fn config() -> Config {
+    pub(super) fn config() -> Config {
         Config {
             listen_addr: "127.0.0.1:0".parse().expect("addr"),
             database_path: PathBuf::from(":memory:"),
@@ -2446,8 +2417,6 @@ mod invite_flow_tests {
         let html = onboarding_intro(&config(), "invite-token");
         assert!(html.contains("Join <span class=\"hero-host\">matrix.example.com</span>"));
         assert!(html.contains("Create your account"));
-        assert!(html.contains("https://matrix.example.com"));
-        assert!(html.contains("data-copy-text=\"https://matrix.example.com\""));
         assert!(html.contains("matrix.org"));
         assert!(
             html.contains("<details"),
@@ -2459,7 +2428,7 @@ mod invite_flow_tests {
     #[test]
     fn form_is_step_two_and_explains_username_and_password() {
         let html = invite_form_html(&config(), "invite-token", "");
-        assert!(html.contains("Step 2 of 3"));
+        assert!(html.contains(copy::FORM_EYEBROW));
         assert!(html.contains("data-invite-form-token=\"invite-token\""));
         assert!(html.contains("aria-describedby=\"username-hint\""));
         assert!(html.contains("aria-describedby=\"password-hint\""));
@@ -2481,8 +2450,8 @@ mod invite_flow_tests {
         assert!(html.contains("alice"));
         assert!(html.contains("correct-horse"));
         assert!(html.contains("Save your recovery key"));
-        assert!(html.contains("server-switch"));
-        assert!(html.contains("Step 3 of 3"));
+        assert!(html.contains("server-box"));
+        assert!(html.contains(copy::SUMMARY_EYEBROW));
         assert!(html.contains("data-summary-token=\"invite-token\""));
     }
 

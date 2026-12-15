@@ -852,7 +852,6 @@ td.actions-cell form {
   }
 }
 
-
 /* ---------------------------------------------------------------------------
  * Invite flow (Element-inspired)
  * ------------------------------------------------------------------------- */
@@ -874,26 +873,16 @@ td.actions-cell form {
   flex: none;
 }
 
-.brand-element {
-  width: 1.45rem;
-  height: 1.45rem;
-}
-
 .brand-matrix {
-  width: 2.35rem;
-  height: 1.1rem;
-  color: var(--heading);
+  width: 1.15rem;
+  height: 1.15rem;
+  color: var(--brand);
 }
 
 .brand-mark svg {
   display: block;
   width: 100%;
   height: 100%;
-}
-
-.brand-matrix svg {
-  width: auto;
-  height: 1.05rem;
 }
 
 .brand-word {
@@ -943,46 +932,6 @@ td.actions-cell form {
   line-height: 1.55;
 }
 
-.server-chip {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  margin: 1.15rem 0 0.9rem;
-  padding: 0.6rem 0.7rem;
-  border: 1px solid var(--border);
-  border-radius: 0.85rem;
-  background: var(--surface-2);
-}
-
-.server-chip-label {
-  color: var(--muted);
-  font-size: 0.73rem;
-  font-weight: 800;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-}
-
-.server-chip code,
-.server-chip-host {
-  flex: 1 1 12rem;
-  min-width: 0;
-  color: var(--heading);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.95rem;
-  overflow-wrap: anywhere;
-  text-decoration: none;
-}
-
-.server-chip-host:hover {
-  color: var(--link);
-  text-decoration: underline;
-}
-
-.server-chip button {
-  margin: 0;
-}
-
 .btn-block {
   display: flex;
   width: 100%;
@@ -996,97 +945,150 @@ td.actions-cell form {
   text-align: center;
 }
 
-.flow-steps {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0.6rem;
+/* Landing keeps one thin row: the whole job, three words per step. */
+.steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
   margin: 1rem 0;
   padding: 0;
   list-style: none;
+  counter-reset: step;
 }
 
-.flow-steps li {
-  display: flex;
-  gap: 0.55rem;
-  min-width: 0;
-  padding: 0.75rem;
+.steps li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.65rem 0.35rem 0.35rem;
   border: 1px solid var(--border);
-  border-radius: 0.9rem;
+  border-radius: 999px;
   background: var(--surface);
-}
-
-.flow-steps strong,
-.flow-steps span:not(.step-num) {
-  display: block;
-}
-
-.flow-steps strong {
-  font-size: 0.9rem;
-  line-height: 1.3;
-}
-
-.flow-steps li div > span {
-  margin-top: 0.15rem;
   color: var(--muted);
-  font-size: 0.78rem;
-  line-height: 1.35;
+  font-size: 0.8rem;
 }
 
-.step-num {
+.steps li::before {
+  counter-increment: step;
+  content: counter(step);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.2rem;
+  height: 1.2rem;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 0.7rem;
+  font-weight: 800;
+}
+
+.steps .is-current {
+  border-color: var(--accent);
+  color: var(--heading);
+  font-weight: 650;
+}
+
+.sub-head {
+  margin: 1.1rem 0 0.5rem;
+  font-size: 0.9rem;
+  font-weight: 700;
+}
+
+/* Step badge reused on the summary cards. */
+.recovery-num {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 1.55rem;
-  height: 1.55rem;
+  width: 1.45rem;
+  height: 1.45rem;
   border-radius: 999px;
   background: var(--accent);
   color: var(--on-accent);
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 800;
-  line-height: 1;
 }
 
-.facts {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0.6rem;
-  margin: 1rem 0;
-}
-
-.fact {
-  display: flex;
-  gap: 0.55rem;
-  min-width: 0;
-  padding: 0.75rem;
-  border: 1px solid var(--border);
-  border-radius: 0.9rem;
-  background: var(--surface);
-}
-
-.fact-dot {
-  flex: none;
-  width: 0.5rem;
-  height: 0.5rem;
-  margin-top: 0.4rem;
-  border-radius: 999px;
-  background: var(--brand);
-}
-
-.fact strong,
-.fact span {
-  display: block;
-}
-
-.fact strong {
-  font-size: 0.88rem;
-}
-
-.fact div > span {
-  margin-top: 0.15rem;
+.card-lead {
+  margin: 0 0 0.6rem;
   color: var(--muted);
-  font-size: 0.78rem;
-  line-height: 1.35;
+  font-size: 0.85rem;
+}
+
+.platforms {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.platforms li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--border);
+  font-size: 0.9rem;
+}
+
+.platforms li:first-child {
+  border-top: 0;
+}
+
+.platform {
+  color: var(--muted);
+}
+
+.platforms a {
+  font-weight: 650;
+}
+
+/* The server is one inline field, not a separate block. */
+.server-box {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.75rem 0 0.35rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 0.7rem;
+  background: var(--surface-2);
+}
+
+.server-box-label {
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.server-box-host {
+  flex: 1 1 10rem;
+  min-width: 0;
+  color: var(--heading);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.92rem;
+  overflow-wrap: anywhere;
+  text-decoration: none;
+}
+
+.server-box-host:hover {
+  color: var(--link);
+  text-decoration: underline;
+}
+
+.server-box button {
+  margin: 0;
+}
+
+.server-warning {
+  margin: 0 0 0.6rem;
+  color: var(--warning-text, var(--heading));
+  font-size: 0.8rem;
+  font-weight: 650;
 }
 
 .fine-print {
@@ -1147,22 +1149,6 @@ td.actions-cell form {
   background: var(--surface);
 }
 
-.steps .step.is-current {
-  border-color: var(--link);
-  color: var(--link);
-  font-weight: 750;
-}
-
-.steps .step.is-done {
-  color: var(--muted);
-}
-
-.steps .step-num {
-  width: 1.25rem;
-  height: 1.25rem;
-  font-size: 0.68rem;
-}
-
 .server-note {
   display: flex;
   align-items: center;
@@ -1194,51 +1180,6 @@ td.actions-cell form {
   font-weight: 800;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-}
-
-.server-switch {
-  margin: 1rem 0;
-  padding: 1rem;
-  border: 1px solid var(--warn-border);
-  border-radius: 1rem;
-  background: var(--warn-bg);
-  color: var(--warn-text);
-}
-
-.switch-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.45rem 0.55rem;
-  margin: 0.5rem 0;
-}
-
-.switch-old {
-  color: var(--muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  text-decoration: line-through;
-}
-
-.switch-arrow {
-  color: var(--muted);
-}
-
-.switch-new {
-  color: var(--warn-text);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 1.05rem;
-  font-weight: 850;
-  overflow-wrap: anywhere;
-}
-
-.server-switch p {
-  margin: 0.35rem 0 0;
-  color: var(--warn-text);
-  font-size: 0.86rem;
-}
-
-.server-switch button {
-  margin: 0;
 }
 
 .card-head {
@@ -1379,43 +1320,6 @@ td.actions-cell form {
   margin-top: 0.2rem;
 }
 
-.app-badges {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.55rem;
-  margin: 0.8rem 0;
-}
-
-.app-badges a {
-  display: flex;
-  flex: 1 1 9rem;
-  max-width: 11rem;
-  align-items: center;
-  justify-content: center;
-  border-radius: 0.65rem;
-  overflow: hidden;
-}
-
-.app-badges img {
-  display: block;
-  width: 100%;
-  height: auto;
-  max-height: 3rem;
-  object-fit: contain;
-}
-
-.app-badges a:hover img {
-  filter: brightness(1.06);
-}
-
-.client-list {
-  display: grid;
-  gap: 0.5rem;
-  margin: 0.65rem 0 0;
-  padding: 0;
-  list-style: none;
-}
-
 .summary-hero {
   margin-bottom: 1rem;
 }
@@ -1429,14 +1333,8 @@ td.actions-cell form {
 }
 
 @media (max-width: 700px) {
-  .flow-steps,
-  .facts {
-    grid-template-columns: 1fr;
-  }
-
-  .facts .fact,
-  .flow-steps li {
-    padding: 0.65rem 0.7rem;
+  .steps li {
+    padding-right: 0.55rem;
   }
 }
 
@@ -1457,8 +1355,8 @@ td.actions-cell form {
     min-width: 100%;
   }
 
-  .app-badges a {
-    max-width: none;
+  .platforms li {
+    align-items: baseline;
   }
 }
 
