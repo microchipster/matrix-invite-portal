@@ -16,7 +16,7 @@ The playbook's `requirements.yml` installs this role from:
 
 ```yaml
 - src: git+https://github.com/microchipster/matrix-invite-portal.git
-  version: v0.2.7
+  version: v0.2.8
   name: matrix-invite-portal
 ```
 
@@ -31,10 +31,10 @@ ansible-galaxy role install git+https://github.com/microchipster/matrix-invite-p
 The role builds its Docker image from this repository by default.
 
 - `matrix_invite_portal_container_image_self_build: true`
-- `matrix_invite_portal_container_image_self_build_repo_version: v0.2.7`
+- `matrix_invite_portal_container_image_self_build_repo_version: v0.2.8`
 
 Pin both the Ansible role and the image build to the same tag or commit. The
-role default is intentionally `v0.2.7`, not `main`: a moving branch lets the
+role default is intentionally `v0.2.8`, not `main`: a moving branch lets the
 playbook and the image disagree, and Ansible cannot tell that a reinstall is
 needed.
 
@@ -77,6 +77,9 @@ Three steps, three words each, used identically everywhere:
 - Detail lives behind a single "Before you start" disclosure, not a fact grid.
 - The Matrix mark is a square SVG with a `viewBox`, so it scales instead of
   clipping in a fixed box.
+- The password-reset flow shares the same shape: a hero landing, a one-card
+  form, and a numbered summary (new password, sign-in reminder) with the same
+  platform rows and server box. Reset pages are titled `Reset password · <host>`.
 - Returning users recover the saved summary from tab-scoped `sessionStorage`.
   The summary script selects the block by `data-summary-token`. Credentials and
   draft state never use `window.name`.

@@ -293,7 +293,7 @@ pub(crate) async fn show_password_reset(
     let now = now_ts();
     if record.redeemed_at.is_some() || matches!(query.step.as_deref(), Some("summary")) {
         return page(
-            &config.portal_title,
+            &password_reset_page_title(config),
             &password_reset_summary_html(
                 config,
                 &token,
@@ -320,7 +320,7 @@ pub(crate) async fn show_password_reset(
         password_reset_intro_html(config, &token, &record.user_id)
     };
 
-    page(&config.portal_title, &body).into_response()
+    page(&password_reset_page_title(config), &body).into_response()
 }
 
 pub(crate) async fn redeem_password_reset(
@@ -371,7 +371,7 @@ pub(crate) async fn redeem_password_reset(
     if form.password != form.confirm_password {
         let message = copy::form_error_notice(copy::PASSWORDS_DO_NOT_MATCH);
         return page(
-            &config.portal_title,
+            &password_reset_page_title(config),
             &password_reset_form_html(
                 config,
                 &token,
@@ -386,7 +386,7 @@ pub(crate) async fn redeem_password_reset(
     if let Err(message) = validate_password(&form.password) {
         let notice = copy::form_error_notice(&message);
         return page(
-            &config.portal_title,
+            &password_reset_page_title(config),
             &password_reset_form_html(
                 config,
                 &token,
@@ -451,7 +451,7 @@ pub(crate) async fn redeem_password_reset(
     }
 
     page(
-        &config.portal_title,
+        &password_reset_page_title(config),
         &password_reset_summary_html(
             config,
             &token,
@@ -487,27 +487,37 @@ pub(crate) async fn synapse_admin_health(
     }
 }
 
-fn password_reset_intro_html(_config: &Config, token: &str, user_id: &str) -> String {
+fn password_reset_page_title(config: &Config) -> String {
+    format!(
+        "Reset password · {}",
+        crate::homeserver_url_host(&config.homeserver_url)
+    )
+}
+
+fn password_reset_intro_html(config: &Config, token: &str, user_id: &str) -> String {
     format!(
         r#"
-<div class="card">
-  <h1>🔐 Reset your password</h1>
-  <p class="muted small">{}</p>
-  {}
-  <ul class="intro-list">
-    <li>🔑 On the next page, choose a new password. You will type it twice to catch typos.</li>
-    <li>🧹 On the next page, you can also log out your other sessions and devices.</li>
-    <li>🧭 The next page has client, help, and Matrix basics links in case you need them.</li>
-    <li>✅ After the reset, this page will show a checklist with your Matrix ID, new password, and useful links.</li>
-  </ul>
-  <div class="actions">
-    <a class="primary" href="/reset/{}?step=form">Continue to password form</a>
-  </div>
+<div class="invite-shell">
+  <section class="hero card">
+    <p class="eyebrow">Reset password</p>
+    <h1>{lede} <span class="hero-host">{user}</span></h1>
+    <a class="button btn-block" href="/reset/{token}?step=form">Choose a new password</a>
+    <p class="meta">About a minute</p>
+  </section>
+
+  {steps}
+
+  {fine_print}
+
+  <p class="quiet">Questions? <a href="{info}" target="_blank" rel="noreferrer">Read the guide</a></p>
 </div>
 "#,
-        copy::read_first("password form"),
-        copy::resetting_password_notice(user_id),
-        encode_minimal(token),
+        lede = copy::RESET_LEDE,
+        user = encode_minimal(user_id),
+        token = encode_minimal(token),
+        steps = copy::RESET_STEPS,
+        fine_print = copy::RESET_FINE_PRINT,
+        info = encode_minimal(&config.info_website_url),
     )
 }
 
@@ -525,44 +535,38 @@ fn password_reset_form_html(
     };
     format!(
         r#"
-<div class="card">
-  <h1>Reset your password</h1>
-  {}
-  {}
-  <form method="post" autocomplete="off">
-    <label for="password">New password</label>
-    <input id="password" name="password" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+<div class="invite-shell">
+  <section class="card">
+    <p class="eyebrow">{eyebrow}</p>
+    <h1>New password for <span class="hero-host">{user}</span></h1>
+    <p class="lede">Signing in on {host}, not matrix.org.</p>
+    {notice}
+    <form method="post" autocomplete="off">
+      <label for="password">New password</label>
+      <input id="password" name="password" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required aria-describedby="password-hint">
+      <p class="hint" id="password-hint">At least 8 characters. A passphrase is easiest to remember.</p>
 
-    <label for="confirm_password">Confirm new password</label>
-    <input id="confirm_password" name="confirm_password" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+      <label for="confirm_password">Type it again</label>
+      <input id="confirm_password" name="confirm_password" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required>
 
-    <div class="check-row">
-      <input id="logout_devices" name="logout_devices" type="checkbox" value="1"{}>
-      <label for="logout_devices">Log out all other sessions and devices after the password is changed</label>
-    </div>
+      <div class="check-row">
+        <input id="logout_devices" name="logout_devices" type="checkbox" value="1"{checked}>
+        <label for="logout_devices">Sign out my other devices</label>
+      </div>
 
-    <button type="submit">🔄 Save new password</button>
-  </form>
-  <div class="section-title">{}</div>
-  <ul class="client-list">
-    {}
-  </ul>
-  {}
-  <p class="muted small"><a href="/reset/{}">{}</a></p>
+      <button type="submit" class="btn-block">Save new password</button>
+    </form>
+  </section>
+
+  <p class="quiet"><a href="/reset/{token}">Back</a></p>
 </div>
 "#,
-        copy::resetting_password_notice(user_id),
-        notice_html.unwrap_or(""),
-        checked,
-        copy::SECTION_HOMESERVER,
-        copy::homeserver_item(
-            &config.homeserver_url,
-            &homeserver_url_host(&config.homeserver_url),
-            "for signing in"
-        ),
-        onboarding_links(config),
-        encode_minimal(token),
-        copy::LINK_READ_INTRO_AGAIN,
+        eyebrow = copy::RESET_FORM_EYEBROW,
+        user = encode_minimal(user_id),
+        host = encode_minimal(&homeserver_url_host(&config.homeserver_url)),
+        notice = notice_html.unwrap_or(""),
+        checked = checked,
+        token = encode_minimal(token),
     )
 }
 
@@ -574,56 +578,85 @@ pub(crate) fn password_reset_summary_html(
     saved_at: Option<i64>,
     logout_devices: bool,
 ) -> String {
-    let devices_note_logged_out =
-        "All other sessions and devices were logged out when your password changed.";
-    let devices_note_kept = "Your other sessions and devices are still signed in.";
-    let devices_note = if logout_devices {
-        devices_note_logged_out
-    } else {
-        devices_note_kept
-    };
     let password = password.unwrap_or("");
     let saved_at = saved_at.unwrap_or_default();
+    let sessions = if logout_devices {
+        copy::SESSIONS_LOGGED_OUT
+    } else {
+        copy::SESSIONS_KEPT
+    };
 
     format!(
         r#"
-<div class="summary-block" data-summary-mode="{}" data-summary-key="{}" data-summary-token="{}" data-summary-password="{}" data-summary-saved-at="{}" data-summary-logout-devices="{}">
-  <div class="section-title">{}</div>
-  <ul class="summary-list">
-    <li><strong>Matrix ID:</strong> <span>{}</span></li>
-    <li><strong>Password:</strong> <span data-summary-field="password">{}</span></li>
-    {}
-    {}
-    <li><strong>Sessions:</strong> <span data-summary-field="sessions" data-sessions-logged-out="{}" data-sessions-kept="{}">{}</span></li>
-    {}
-    {}
-  </ul>
-  <p class="summary-note">✅ Your password has been reset.</p>
-  {}
-  {}
+<div class="invite-shell summary-block"
+     data-summary-mode="{mode}"
+     data-summary-key="{key}"
+     data-summary-token="{token}"
+     data-summary-password="{password}"
+     data-summary-saved-at="{saved_at}"
+     data-summary-logout-devices="{logout}">
+  <section class="card summary-hero">
+    <p class="eyebrow">{eyebrow}</p>
+    <h1>Password changed</h1>
+    <p class="lede">{user}</p>
+  </section>
+
+  <section class="card">
+    <div class="recovery-head"><span class="recovery-num">2</span><h2>{password_heading}</h2></div>
+    <div class="credentials">
+      {password_row}
+    </div>
+    <p class="sessions" data-summary-field="sessions" data-sessions-logged-out="{sessions_out}" data-sessions-kept="{sessions_kept}">{sessions}</p>
+    <div class="server-box">
+      <span class="server-box-label">{server_label}</span>
+      <a class="server-box-host" href="{url}" target="_blank" rel="noreferrer">{host}</a>
+      <button type="button" class="btn small secondary" data-copy-text="{url}">Copy</button>
+    </div>
+    <p class="server-warning">{server_warning}</p>
+  </section>
+
+  <section class="card">
+    <div class="recovery-head"><span class="recovery-num">3</span><h2>{sign_in_heading}</h2></div>
+    <p class="card-lead">{sign_in_body}</p>
+    {links}
+  </section>
+
+  <p class="quiet">{privacy} <a href="{help}" target="_blank" rel="noreferrer">Help</a></p>
+
+  <div class="actions summary-actions">
+    <a class="secondary" href="/reset/{token}">Read the intro again</a>
+  </div>
 </div>
+{script}
 "#,
-        encode_minimal(if password.is_empty() { "load" } else { "save" }),
-        encode_minimal(&summary_storage_key(token)),
-        encode_minimal(token),
-        encode_minimal(password),
-        encode_minimal(&saved_at.to_string()),
-        encode_minimal(if logout_devices { "1" } else { "0" }),
-        copy::CHECKLIST_TITLE,
-        encode_minimal(user_id),
-        encode_minimal(password),
-        copy::RECOVERY_KEY_ITEM,
-        copy::provider_item(
-            &homeserver_url_host(&config.homeserver_url),
-            &config.homeserver_url
+        mode = if password.is_empty() { "load" } else { "save" },
+        key = encode_minimal(&summary_storage_key(token)),
+        token = encode_minimal(token),
+        password = encode_minimal(password),
+        saved_at = encode_minimal(&saved_at.to_string()),
+        logout = if logout_devices { "1" } else { "0" },
+        eyebrow = copy::RESET_SUMMARY_EYEBROW,
+        user = encode_minimal(user_id),
+        password_heading = copy::NEW_PASSWORD_HEADING,
+        password_row = copy::credential_row(
+            "Password",
+            "password",
+            "[data-summary-field=password]",
+            password
         ),
-        encode_minimal(devices_note_logged_out),
-        encode_minimal(devices_note_kept),
-        encode_minimal(devices_note),
-        copy::CLIENTS_ITEM,
-        copy::PRIVACY_ITEM,
-        onboarding_links(config),
-        password_reset_summary_state_script(token),
+        sessions = encode_minimal(sessions),
+        sessions_out = encode_minimal(copy::SESSIONS_LOGGED_OUT),
+        sessions_kept = encode_minimal(copy::SESSIONS_KEPT),
+        server_label = copy::SERVER_LABEL,
+        server_warning = copy::SERVER_WARNING,
+        host = encode_minimal(&homeserver_url_host(&config.homeserver_url)),
+        url = encode_minimal(&config.homeserver_url),
+        sign_in_heading = copy::SIGN_IN_AGAIN_HEADING,
+        sign_in_body = copy::SIGN_IN_AGAIN_BODY,
+        links = onboarding_links(config),
+        privacy = copy::PRIVACY_NOTE,
+        help = encode_minimal(&config.info_website_url),
+        script = password_reset_summary_state_script(token),
     )
 }
 
@@ -1146,6 +1179,62 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_config() -> Config {
+        crate::invite_flow_tests::config()
+    }
+
+    #[test]
+    fn reset_intro_matches_the_invite_landing_shape() {
+        let html = password_reset_intro_html(&test_config(), "tok", "@alice:example.com");
+        assert!(html.contains("hero card"));
+        assert!(html.contains(copy::RESET_STEPS));
+        assert!(html.contains(copy::RESET_FINE_PRINT));
+        assert!(html.contains("@alice:example.com"));
+        assert_eq!(html.matches("@alice:example.com").count(), 1);
+        assert!(password_reset_page_title(&test_config()).starts_with("Reset password"));
+    }
+
+    #[test]
+    fn reset_summary_lists_every_platform_and_the_server_box() {
+        let html = password_reset_summary_html(
+            &test_config(),
+            "tok",
+            "@alice:example.com",
+            Some("new-password"),
+            Some(1_700_000_000),
+            true,
+        );
+        assert!(html.contains("recovery-num\">2"));
+        assert!(html.contains("recovery-num\">3"));
+        assert!(html.contains("data-summary-field=\"sessions\""));
+        assert!(html.contains("server-box"));
+        assert!(html.contains("data-copy-text=\"https://matrix.example.com\""));
+        for platform in [
+            "App Store",
+            "Google Play",
+            "Download",
+            "Open on this server",
+        ] {
+            assert!(html.contains(platform), "missing {platform}");
+        }
+        assert!(html.contains(copy::SESSIONS_LOGGED_OUT));
+        assert!(html.contains(copy::SESSIONS_KEPT));
+    }
+
+    #[test]
+    fn reset_form_keeps_logout_devices_checked_after_an_error() {
+        let html = password_reset_form_html(
+            &test_config(),
+            "tok",
+            "@alice:example.com",
+            Some("<div class=\"notice error\">bad</div>"),
+            true,
+        );
+        assert!(html.contains("checked"));
+        assert!(html.contains("Step 1 of 3"));
+        assert!(html.contains("matrix.org"));
+    }
 
     #[test]
     fn reset_script_selects_the_block_by_token_and_never_uses_window_name() {

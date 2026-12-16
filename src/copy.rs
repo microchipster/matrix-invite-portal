@@ -5,55 +5,12 @@
 //! single edit updates every page that shows it. Static HTML fragments are
 //! constants; anything embedding user or server data is a small builder.
 
-// The Matrix app shows the recovery key after the user signs in. The portal
-// never displays it, so every mention states where and when it appears;
-// otherwise users look for a key in the checklist that will never show up.
-pub(crate) const RECOVERY_KEY_ITEM: &str = r#"<li class="summary-critical"><strong>Recovery key:</strong> not shown here. Your app shows it after you sign in; save it then. Without it, encrypted messages may be unreadable.</li>"#;
-
-pub(crate) const CHECKLIST_TITLE: &str = "Your account checklist";
-
-// "see the links below" points at onboarding_links(), rendered right after the
-// checklist on both summary pages.
-pub(crate) const CLIENTS_ITEM: &str = r#"<li><strong>Clients:</strong> sign in on as many apps and devices as you like. Any Matrix client works — see the links below.</li>"#;
-pub(crate) const PRIVACY_ITEM: &str = r#"<li><strong>Privacy:</strong> keep your real name, email, phone number, and other personal details out of your username and profile.</li>"#;
-
-pub(crate) const SECTION_HOMESERVER: &str = "Your homeserver";
-pub(crate) const LINK_READ_INTRO_AGAIN: &str = "Read the intro again";
-
 pub(crate) const PASSWORDS_DO_NOT_MATCH: &str = "Passwords do not match.";
-
-pub(crate) fn read_first(target: &str) -> String {
-    format!("Read these notes first, then continue to the {}.", target)
-}
 
 pub(crate) fn form_error_notice(message: &str) -> String {
     format!(
         r#"<div class="notice error form-error" role="alert">⚠️ {}</div>"#,
         crate::encode_minimal(message)
-    )
-}
-
-pub(crate) fn homeserver_item(url: &str, host: &str, hint: &str) -> String {
-    format!(
-        r#"<li><strong>Homeserver ({}):</strong> <a href="{}" target="_blank" rel="noreferrer">{}</a></li>"#,
-        crate::encode_minimal(hint),
-        crate::encode_minimal(url),
-        crate::encode_minimal(host)
-    )
-}
-
-pub(crate) fn provider_item(display: &str, copy_value: &str) -> String {
-    format!(
-        r#"<li class="summary-provider"><strong>Account provider (homeserver):</strong> <span class="summary-provider-url">{}</span><button type="button" class="summary-copy-button" data-copy-text="{}">📋 Copy address</button></li>"#,
-        crate::encode_minimal(display),
-        crate::encode_minimal(copy_value)
-    )
-}
-
-pub(crate) fn resetting_password_notice(user_id: &str) -> String {
-    format!(
-        r#"<div class="notice info">You are resetting the password for <strong>{}</strong>.</div>"#,
-        crate::encode_minimal(user_id)
     )
 }
 
@@ -133,6 +90,34 @@ pub(crate) const RECOVERY_KEY_BODY: &str =
     "Element X offers to set up a <strong>recovery key</strong> after you sign in. Save it in your password manager.";
 pub(crate) const RECOVERY_KEY_WARNING: &str =
     "Skip it and encrypted messages can be lost, even by us.";
+
+pub(crate) const RESET_LEDE: &str = "Choose a new password for";
+
+// Same three-word rhythm as the invite flow, but the reset job is its own.
+pub(crate) const RESET_STEPS: &str = r#"<ol class="steps">
+  <li>Choose password</li>
+  <li>Save it</li>
+  <li>Sign in again</li>
+</ol>"#;
+
+pub(crate) const RESET_FINE_PRINT: &str = r#"<details class="fine-print">
+  <summary>Before you start</summary>
+  <ul>
+    <li>You type the new password twice, to catch typos.</li>
+    <li>You can sign out your other devices at the same time.</li>
+  </ul>
+</details>"#;
+
+pub(crate) const RESET_FORM_EYEBROW: &str = "Step 1 of 3";
+pub(crate) const RESET_SUMMARY_EYEBROW: &str = "Steps 2 and 3";
+
+pub(crate) const NEW_PASSWORD_HEADING: &str = "Your new password";
+pub(crate) const SESSIONS_LOGGED_OUT: &str = "Other sessions and devices were signed out.";
+pub(crate) const SESSIONS_KEPT: &str = "Your other sessions and devices are still signed in.";
+
+pub(crate) const SIGN_IN_AGAIN_HEADING: &str = "Sign in again";
+pub(crate) const SIGN_IN_AGAIN_BODY: &str =
+    "Open your Matrix app and sign in with the password above. If it asks for a server, use the one on the card above.";
 
 pub(crate) const PRIVACY_NOTE: &str =
     "Keep your real name, email address, phone number, and photo out of your profile.";

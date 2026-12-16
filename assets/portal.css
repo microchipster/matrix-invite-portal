@@ -1084,6 +1084,12 @@ td.actions-cell form {
   margin: 0;
 }
 
+.sessions {
+  margin: 0.5rem 0 0.75rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
 .server-warning {
   margin: 0 0 0.6rem;
   color: var(--warning-text, var(--heading));

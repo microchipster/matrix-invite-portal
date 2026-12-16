@@ -17,7 +17,7 @@ matrix_invite_portal_identifier: matrix-invite-portal
 matrix_invite_portal_container_image_self_build: true
 matrix_invite_portal_container_image_self_build_repo: "https://github.com/microchipster/matrix-invite-portal.git"
 # Defaults to `main`, but you can override it with a branch, tag, or commit SHA.
-matrix_invite_portal_container_image_self_build_repo_version: v0.2.7
+matrix_invite_portal_container_image_self_build_repo_version: v0.2.8
 matrix_invite_portal_container_image: "localhost/matrix-invite-portal:latest"
 
 # Paths
