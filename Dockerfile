@@ -1,4 +1,4 @@
-FROM rust:1.96-alpine AS builder
+FROM rust:1.100-alpine AS builder
 
 RUN apk add --no-cache build-base musl-dev pkgconfig
 
@@ -7,7 +7,7 @@ COPY . .
 
 RUN cargo build --release
 
-FROM alpine:3.20
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates
 
