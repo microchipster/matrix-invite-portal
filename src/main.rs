@@ -14,7 +14,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use hmac::{Hmac, Mac};
 use htmlescape::encode_minimal;
 use rand::{rng, RngExt};
@@ -730,6 +733,7 @@ const COPY_JS: &str = r#"<script>
 </script>"#;
 
 fn html_document(title: &str, body: String, body_class: &str, include_copy_js: bool) -> String {
+    let favicon = format!("data:image/svg+xml;base64,{}", STANDARD.encode(MATRIX_MARK));
     format!(
         r##"<!doctype html>
 <html lang="en">
@@ -740,7 +744,7 @@ fn html_document(title: &str, body: String, body_class: &str, include_copy_js: b
   <meta name="theme-color" content="#f7f9fa" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#101317" media="(prefers-color-scheme: dark)">
   <meta name="format-detection" content="telephone=no">
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" type="image/svg+xml" href="{favicon}">
   <title>{title}</title>
   <style>{css}</style>
   {copy_js}
@@ -753,6 +757,7 @@ fn html_document(title: &str, body: String, body_class: &str, include_copy_js: b
 </body>
 </html>"##,
         title = encode_minimal(title),
+        favicon = favicon,
         body = body,
         css = PORTAL_CSS,
         copy_js = if include_copy_js { COPY_JS } else { "" },
