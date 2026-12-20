@@ -21,6 +21,7 @@ const RESET_SUMMARY_TTL_SECONDS: i64 = 48 * 60 * 60;
 
 #[derive(Debug)]
 struct PasswordResetRecord {
+    reset_id: String,
     expires_at: i64,
     user_id: String,
     redeemed_at: Option<i64>,
@@ -68,6 +69,35 @@ pub(crate) struct PasswordResetListQuery {
     status: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
+    search: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct PasswordResetRevokeAllRequest {
+    pub(crate) reason: Option<String>,
+    pub(crate) confirm: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PasswordResetExtendRequest {
+    pub(crate) extend_hours: i64,
+    pub(crate) reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PasswordResetEventRecord {
+    pub(crate) id: i64,
+    pub(crate) reset_id: String,
+    pub(crate) event_type: String,
+    pub(crate) created_at: i64,
+    pub(crate) actor: Option<String>,
+    pub(crate) details: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PasswordResetDetailResponse {
+    pub(crate) reset: PasswordResetListRecord,
+    pub(crate) events: Vec<PasswordResetEventRecord>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,6 +203,16 @@ pub(crate) fn create_password_reset_record(
         ],
     )?;
 
+    let details = serde_json::json!({"note": request.note, "user_id": request.user_id}).to_string();
+    record_reset_event(
+        &conn,
+        &reset_id,
+        &token_hash,
+        "created",
+        Some(&created_by),
+        Some(&details),
+    )?;
+
     Ok(CreatePasswordResetResponse {
         reset_id,
         reset_url: reset_link(config, &token),
@@ -198,6 +238,7 @@ pub(crate) async fn list_password_resets(
         query.status.as_deref(),
         query.limit.unwrap_or(100),
         query.offset.unwrap_or(0),
+        query.search.as_deref(),
     ) {
         Ok(records) => Json(records).into_response(),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
@@ -426,7 +467,13 @@ pub(crate) async fn redeem_password_reset(
     if let Err(err) =
         synapse_reset_password(config, &record.user_id, &form.password, logout_devices).await
     {
-        let _ = mark_password_reset_failure(&conn, &token_hash, now, &err.to_string());
+        let _ = mark_password_reset_failure(
+            &conn,
+            &record.reset_id,
+            &token_hash,
+            now,
+            &err.to_string(),
+        );
         return html_error(
             StatusCode::BAD_GATEWAY,
             "Password reset failed",
@@ -437,12 +484,19 @@ pub(crate) async fn redeem_password_reset(
     let saved_at = now_ts();
     if let Err(err) = finalize_password_reset(
         &conn,
+        &record.reset_id,
         &token_hash,
         saved_at,
         &record.user_id,
         logout_devices,
     ) {
-        let _ = mark_password_reset_failure(&conn, &token_hash, saved_at, &err.to_string());
+        let _ = mark_password_reset_failure(
+            &conn,
+            &record.reset_id,
+            &token_hash,
+            saved_at,
+            &err.to_string(),
+        );
         return html_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             copy::ERROR_TITLE,
@@ -494,7 +548,7 @@ fn password_reset_page_title(config: &Config) -> String {
     )
 }
 
-fn password_reset_intro_html(config: &Config, token: &str, user_id: &str) -> String {
+pub(crate) fn password_reset_intro_html(config: &Config, token: &str, user_id: &str) -> String {
     format!(
         r#"
 <div class="invite-shell">
@@ -511,6 +565,37 @@ fn password_reset_intro_html(config: &Config, token: &str, user_id: &str) -> Str
 
   <p class="quiet">Questions? <a href="{info}" target="_blank" rel="noreferrer">Read the guide</a></p>
 </div>
+<script>
+  (() => {{
+    const summaryKey = "{storage_key}";
+    const token = "{token}";
+    const summaryUrl = '/reset/' + token + '?step=summary';
+    const maxAgeMs = {ttl_seconds} * 1000;
+    const parseSnapshot = (raw) => {{
+      try {{
+        if (!raw) return null;
+        const state = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (!state || state.token !== token || !state.password) return null;
+        if (Date.now() - (Number(state.saved_at) || 0) > maxAgeMs) return null;
+        return state;
+      }} catch (_) {{
+        return null;
+      }}
+    }};
+    const state =
+      parseSnapshot(window.sessionStorage.getItem(summaryKey)) ||
+      parseSnapshot(window.history.state && window.history.state.matrixInvitePortalSummary);
+    if (!state) {{
+      try {{ window.sessionStorage.removeItem(summaryKey); }} catch (_) {{}}
+      return;
+    }}
+    try {{
+      window.sessionStorage.setItem(summaryKey, JSON.stringify(state));
+      window.history.replaceState({{ matrixInvitePortalSummary: state }}, '', summaryUrl);
+      window.location.replace(summaryUrl);
+    }} catch (_) {{}}
+  }})();
+</script>
 "#,
         lede = copy::RESET_LEDE,
         user = encode_minimal(user_id),
@@ -518,10 +603,12 @@ fn password_reset_intro_html(config: &Config, token: &str, user_id: &str) -> Str
         steps = copy::RESET_STEPS,
         fine_print = copy::RESET_FINE_PRINT,
         info = encode_minimal(&config.info_website_url),
+        storage_key = encode_minimal(&summary_storage_key(token)),
+        ttl_seconds = RESET_SUMMARY_TTL_SECONDS,
     )
 }
 
-fn password_reset_form_html(
+pub(crate) fn password_reset_form_html(
     config: &Config,
     token: &str,
     user_id: &str,
@@ -921,6 +1008,7 @@ fn load_password_reset_record(
     conn.query_row(
         r#"
         SELECT
+            reset_id,
             expires_at,
             user_id,
             redeemed_at,
@@ -932,11 +1020,12 @@ fn load_password_reset_record(
         params![token_hash],
         |row| {
             Ok(PasswordResetRecord {
-                expires_at: row.get(0)?,
-                user_id: row.get(1)?,
-                redeemed_at: row.get(2)?,
-                revoked_at: row.get(3)?,
-                logout_devices: row.get(4)?,
+                reset_id: row.get(0)?,
+                expires_at: row.get(1)?,
+                user_id: row.get(2)?,
+                redeemed_at: row.get(3)?,
+                revoked_at: row.get(4)?,
+                logout_devices: row.get(5)?,
             })
         },
     )
@@ -970,6 +1059,7 @@ fn claim_password_reset(
 
 fn finalize_password_reset(
     conn: &Connection,
+    reset_id: &str,
     token_hash: &str,
     saved_at: i64,
     user_id: &str,
@@ -990,12 +1080,23 @@ fn finalize_password_reset(
         "#,
         params![token_hash, saved_at, user_id, i64::from(logout_devices)],
     )?;
+    let details =
+        serde_json::json!({"user_id": user_id, "logout_devices": logout_devices}).to_string();
+    record_reset_event(
+        conn,
+        reset_id,
+        token_hash,
+        "redeemed",
+        Some(user_id),
+        Some(&details),
+    )?;
 
     Ok(())
 }
 
 fn mark_password_reset_failure(
     conn: &Connection,
+    reset_id: &str,
     token_hash: &str,
     now: i64,
     reason: &str,
@@ -1012,8 +1113,125 @@ fn mark_password_reset_failure(
         "#,
         params![token_hash, reason, now],
     )?;
+    let details = serde_json::json!({"reason": reason}).to_string();
+    record_reset_event(conn, reset_id, token_hash, "failed", None, Some(&details))?;
 
     Ok(())
+}
+
+pub(crate) fn password_reset_detail(
+    database_path: &std::path::Path,
+    reset_id: &str,
+) -> Result<PasswordResetDetailResponse, AppError> {
+    let conn = open_connection(database_path)?;
+    let reset = conn
+        .query_row(
+            r#"
+            SELECT reset_id, token_preview, created_at, expires_at, created_by, note, user_id,
+                   revoked_at, redeemed_at, redeemed_by, last_failure_reason, last_failure_at
+            FROM password_resets
+            WHERE reset_id = ?1
+            "#,
+            params![reset_id],
+            |row| {
+                Ok(PasswordResetListRecord {
+                    reset_id: row.get(0)?,
+                    token_preview: row.get(1)?,
+                    created_at: row.get(2)?,
+                    expires_at: row.get(3)?,
+                    created_by: row.get(4)?,
+                    note: row.get(5)?,
+                    user_id: row.get(6)?,
+                    revoked_at: row.get(7)?,
+                    redeemed_at: row.get(8)?,
+                    redeemed_by: row.get(9)?,
+                    last_failure_reason: row.get(10)?,
+                    last_failure_at: row.get(11)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Password reset not found.".into()))?;
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, reset_id, event_type, created_at, actor, details
+        FROM password_reset_events
+        WHERE reset_id = ?1
+        ORDER BY id DESC
+        "#,
+    )?;
+    let events = stmt
+        .query_map(params![reset_id], |row| {
+            Ok(PasswordResetEventRecord {
+                id: row.get(0)?,
+                reset_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                event_type: row.get(2)?,
+                created_at: row.get(3)?,
+                actor: row.get(4)?,
+                details: row.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(PasswordResetDetailResponse { reset, events })
+}
+
+pub(crate) async fn get_password_reset(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    AxumPath(reset_id): AxumPath<String>,
+) -> Response {
+    if !crate::is_authorized(&headers, &state.config.admin_token) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match password_reset_detail(&state.config.database_path, &reset_id) {
+        Ok(detail) => Json(detail).into_response(),
+        Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+pub(crate) async fn extend_password_reset(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    AxumPath(reset_id): AxumPath<String>,
+    Json(request): Json<PasswordResetExtendRequest>,
+) -> Response {
+    if !crate::is_authorized(&headers, &state.config.admin_token) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !(1..=8760).contains(&request.extend_hours) {
+        return json_error(StatusCode::BAD_REQUEST, "extend_hours must be 1..=8760");
+    }
+    match extend_password_reset_record(
+        &state.config.database_path,
+        &reset_id,
+        request.extend_hours,
+        request.reason.as_deref(),
+    ) {
+        Ok(expires_at) => {
+            Json(serde_json::json!({"status":"extended","expires_at":expires_at})).into_response()
+        }
+        Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
+        Err(AppError::Conflict(message)) => json_error(StatusCode::CONFLICT, message),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+pub(crate) async fn rotate_password_reset(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    AxumPath(reset_id): AxumPath<String>,
+    Json(request): Json<PasswordResetActionRequest>,
+) -> Response {
+    if !crate::is_authorized(&headers, &state.config.admin_token) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match rotate_password_reset_record(&state.config, &reset_id, request.reason.as_deref()) {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
+        Err(AppError::Conflict(message)) => json_error(StatusCode::CONFLICT, message),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
 }
 
 pub(crate) fn list_password_resets_records(
@@ -1021,11 +1239,12 @@ pub(crate) fn list_password_resets_records(
     status: Option<&str>,
     limit: i64,
     offset: i64,
+    search: Option<&str>,
 ) -> Result<Vec<PasswordResetListRecord>, AppError> {
     let now = now_ts();
     let limit = limit.clamp(1, 500);
     let offset = offset.max(0);
-    let filter = match status.unwrap_or("all") {
+    let mut filter = match status.unwrap_or("all") {
         "active" => {
             format!("WHERE revoked_at IS NULL AND redeemed_at IS NULL AND expires_at > {now}")
         }
@@ -1036,6 +1255,16 @@ pub(crate) fn list_password_resets_records(
         "revoked" => "WHERE revoked_at IS NOT NULL".to_owned(),
         _ => String::new(),
     };
+    let mut bind: Vec<String> = Vec::new();
+    if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {
+        let clause = "(reset_id LIKE ?1 ESCAPE '\\' OR token_preview LIKE ?1 ESCAPE '\\' OR user_id LIKE ?1 ESCAPE '\\' OR COALESCE(note, '') LIKE ?1 ESCAPE '\\' OR created_by LIKE ?1 ESCAPE '\\')";
+        if filter.is_empty() {
+            filter = format!("WHERE {clause}");
+        } else {
+            filter = format!("{filter} AND {clause}");
+        }
+        bind.push(crate::like_pattern(search));
+    }
     let sql = format!(
         r#"
         SELECT reset_id, token_preview, created_at, expires_at, created_by, note, user_id,
@@ -1049,7 +1278,7 @@ pub(crate) fn list_password_resets_records(
 
     let conn = open_connection(database_path)?;
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |row| {
         Ok(PasswordResetListRecord {
             reset_id: row.get(0)?,
             token_preview: row.get(1)?,
@@ -1074,14 +1303,43 @@ pub(crate) fn list_password_resets_records(
     Ok(records)
 }
 
+fn reset_token_hash(conn: &Connection, reset_id: &str) -> Result<String, AppError> {
+    conn.query_row(
+        "SELECT token_hash FROM password_resets WHERE reset_id = ?1",
+        params![reset_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()?
+    .ok_or_else(|| AppError::NotFound("Password reset not found.".into()))
+}
+
+pub(crate) fn record_reset_event(
+    conn: &Connection,
+    reset_id: &str,
+    token_hash: &str,
+    event_type: &str,
+    actor: Option<&str>,
+    details: Option<&str>,
+) -> Result<(), AppError> {
+    conn.execute(
+        r#"
+        INSERT INTO password_reset_events (reset_id, token_hash, event_type, created_at, actor, details)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "#,
+        params![reset_id, token_hash, event_type, now_ts(), actor, details],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn expire_password_reset_record(
     database_path: &std::path::Path,
     reset_id: &str,
-    _reason: Option<&str>,
+    reason: Option<&str>,
 ) -> Result<(), AppError> {
     let now = now_ts();
     let conn = open_connection(database_path)?;
-    let updated = conn.execute(
+    let token_hash = reset_token_hash(&conn, reset_id)?;
+    conn.execute(
         r#"
         UPDATE password_resets
         SET expires_at = CASE WHEN expires_at > ?2 THEN ?2 ELSE expires_at END,
@@ -1092,20 +1350,27 @@ pub(crate) fn expire_password_reset_record(
         "#,
         params![reset_id, now],
     )?;
-    if updated == 0 {
-        return Err(AppError::NotFound("Password reset not found.".into()));
-    }
+    let details = serde_json::json!({"reason": reason}).to_string();
+    record_reset_event(
+        &conn,
+        reset_id,
+        &token_hash,
+        "expired",
+        Some("admin-api"),
+        Some(&details),
+    )?;
     Ok(())
 }
 
 pub(crate) fn revoke_password_reset_record(
     database_path: &std::path::Path,
     reset_id: &str,
-    _reason: Option<&str>,
+    reason: Option<&str>,
 ) -> Result<(), AppError> {
     let now = now_ts();
     let conn = open_connection(database_path)?;
-    let updated = conn.execute(
+    let token_hash = reset_token_hash(&conn, reset_id)?;
+    conn.execute(
         r#"
         UPDATE password_resets
         SET revoked_at = COALESCE(revoked_at, ?2),
@@ -1116,30 +1381,215 @@ pub(crate) fn revoke_password_reset_record(
         "#,
         params![reset_id, now],
     )?;
-    if updated == 0 {
-        return Err(AppError::NotFound("Password reset not found.".into()));
-    }
+    let details = serde_json::json!({"reason": reason}).to_string();
+    record_reset_event(
+        &conn,
+        reset_id,
+        &token_hash,
+        "revoked",
+        Some("admin-api"),
+        Some(&details),
+    )?;
     Ok(())
 }
 
 pub(crate) fn revoke_all_password_resets_record(
     database_path: &std::path::Path,
-    _reason: Option<&str>,
+    reason: Option<&str>,
 ) -> Result<usize, AppError> {
     let now = now_ts();
+    let mut conn = open_connection(database_path)?;
+    let tx = conn.transaction()?;
+    let rows = {
+        let mut stmt = tx
+            .prepare("SELECT reset_id, token_hash FROM password_resets WHERE revoked_at IS NULL")?;
+        let mut rows = Vec::new();
+        for row in stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            rows.push(row?);
+        }
+        rows
+    };
+    let count = rows.len();
+    let details = serde_json::json!({"reason": reason, "scope": "all"}).to_string();
+    for (reset_id, token_hash) in rows {
+        tx.execute(
+            r#"
+            UPDATE password_resets
+            SET revoked_at = COALESCE(revoked_at, ?2),
+                claimed_at = NULL,
+                claimed_until = NULL,
+                claimed_by = NULL
+            WHERE reset_id = ?1
+            "#,
+            params![reset_id, now],
+        )?;
+        tx.execute(
+            r#"
+            INSERT INTO password_reset_events (reset_id, token_hash, event_type, created_at, actor, details)
+            VALUES (?1, ?2, 'revoked', ?3, 'admin-api', ?4)
+            "#,
+            params![reset_id, token_hash, now, details],
+        )?;
+    }
+    tx.commit()?;
+    Ok(count)
+}
+
+pub(crate) fn count_revocable_password_resets(
+    database_path: &std::path::Path,
+) -> Result<i64, AppError> {
     let conn = open_connection(database_path)?;
-    let updated = conn.execute(
+    let count = conn.query_row(
+        "SELECT COUNT(*) FROM password_resets WHERE revoked_at IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count)
+}
+
+pub(crate) fn extend_password_reset_record(
+    database_path: &std::path::Path,
+    reset_id: &str,
+    extend_hours: i64,
+    reason: Option<&str>,
+) -> Result<i64, AppError> {
+    let now = now_ts();
+    let conn = open_connection(database_path)?;
+    let row = conn
+        .query_row(
+            r#"
+            SELECT token_hash, expires_at, redeemed_at, revoked_at
+            FROM password_resets
+            WHERE reset_id = ?1
+            "#,
+            params![reset_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Password reset not found.".into()))?;
+    let (token_hash, expires_at, redeemed_at, revoked_at) = row;
+    if revoked_at.is_some() {
+        return Err(AppError::Conflict(
+            "Revoked reset links cannot be extended.".into(),
+        ));
+    }
+    if redeemed_at.is_some() {
+        return Err(AppError::Conflict(
+            "Redeemed reset links cannot be extended.".into(),
+        ));
+    }
+    if expires_at <= now {
+        return Err(AppError::Conflict(
+            "Expired reset links cannot be extended.".into(),
+        ));
+    }
+    let new_expires_at = expires_at + extend_hours * 3600;
+    conn.execute(
+        "UPDATE password_resets SET expires_at = ?2 WHERE reset_id = ?1",
+        params![reset_id, new_expires_at],
+    )?;
+    let details = serde_json::json!({"extend_hours": extend_hours, "reason": reason}).to_string();
+    record_reset_event(
+        &conn,
+        reset_id,
+        &token_hash,
+        "extended",
+        Some("admin-api"),
+        Some(&details),
+    )?;
+    Ok(new_expires_at)
+}
+
+pub(crate) fn rotate_password_reset_record(
+    config: &Config,
+    reset_id: &str,
+    reason: Option<&str>,
+) -> Result<CreatePasswordResetResponse, AppError> {
+    let now = now_ts();
+    let conn = open_connection(&config.database_path)?;
+    let row = conn
+        .query_row(
+            r#"
+            SELECT expires_at, user_id, note, redeemed_at, revoked_at
+            FROM password_resets
+            WHERE reset_id = ?1
+            "#,
+            params![reset_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Password reset not found.".into()))?;
+    let (expires_at, user_id, _note, redeemed_at, revoked_at) = row;
+    if revoked_at.is_some() {
+        return Err(AppError::Conflict(
+            "Revoked reset links cannot be rotated.".into(),
+        ));
+    }
+    if redeemed_at.is_some() {
+        return Err(AppError::Conflict(
+            "Redeemed reset links cannot be rotated.".into(),
+        ));
+    }
+    if expires_at <= now {
+        return Err(AppError::Conflict(
+            "Expired reset links cannot be rotated.".into(),
+        ));
+    }
+
+    let token = generate_token();
+    let token_hash = hash_token(&token);
+    let token_preview = token_preview(&token);
+    let new_expires_at = now + config.default_password_reset_ttl_hours.max(1) * 3600;
+    conn.execute(
         r#"
         UPDATE password_resets
-        SET revoked_at = COALESCE(revoked_at, ?1),
+        SET token_hash = ?2,
+            token_preview = ?3,
+            expires_at = ?4,
             claimed_at = NULL,
             claimed_until = NULL,
-            claimed_by = NULL
-        WHERE revoked_at IS NULL
+            claimed_by = NULL,
+            last_failure_reason = NULL,
+            last_failure_at = NULL
+        WHERE reset_id = ?1
         "#,
-        params![now],
+        params![reset_id, token_hash, token_preview, new_expires_at],
     )?;
-    Ok(updated)
+    let details = serde_json::json!({"reason": reason}).to_string();
+    record_reset_event(
+        &conn,
+        reset_id,
+        &token_hash,
+        "rotated",
+        Some("admin-api"),
+        Some(&details),
+    )?;
+    Ok(CreatePasswordResetResponse {
+        reset_id: reset_id.to_owned(),
+        reset_url: reset_link(config, &token),
+        token,
+        token_preview,
+        created_at: now,
+        expires_at: new_expires_at,
+        user_id,
+    })
 }
 
 pub(crate) fn migrate_password_resets_schema(_conn: &Connection) -> Result<(), AppError> {
@@ -1193,6 +1643,9 @@ mod tests {
         assert!(html.contains("@alice:example.com"));
         assert_eq!(html.matches("@alice:example.com").count(), 1);
         assert!(password_reset_page_title(&test_config()).starts_with("Reset password"));
+        assert!(html.contains("sessionStorage"));
+        assert!(!html.contains("localStorage"));
+        assert!(!html.contains("window.name"));
     }
 
     #[test]
@@ -1213,8 +1666,8 @@ mod tests {
         for platform in [
             "App Store",
             "Google Play",
-            "Download",
-            "Open on this server",
+            "Element Desktop",
+            "Element Web on this server",
         ] {
             assert!(html.contains(platform), "missing {platform}");
         }

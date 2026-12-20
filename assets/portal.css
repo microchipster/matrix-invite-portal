@@ -1409,3 +1409,43 @@ td.actions-cell form {
 .danger-zone form {
   margin-top: 0.75rem;
 }
+
+/* Admin row actions, extension forms, preview selector, mobile tables. */
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.row-actions .inline-form,
+.row-actions .extend-form {
+  margin: 0;
+}
+
+.extend-form {
+  display: inline-flex;
+  gap: 0.25rem;
+  align-items: center;
+}
+
+.extend-form input[type="number"] {
+  width: 4.25rem;
+  margin: 0;
+  padding: 0.3rem 0.35rem;
+  font-size: 0.8rem;
+}
+
+.preview-nav {
+  margin: 0.5rem 0 0.75rem;
+}
+
+@media (max-width: 760px) {
+  .col-secondary {
+    display: none;
+  }
+
+  .row-actions {
+    gap: 0.25rem;
+  }
+}

@@ -36,6 +36,13 @@ type HmacSha1 = Hmac<Sha1>;
 #[derive(Clone)]
 struct AppState {
     config: Arc<Config>,
+    login: Arc<std::sync::Mutex<LoginLimiter>>,
+}
+
+#[derive(Debug, Default)]
+struct LoginLimiter {
+    failures: u32,
+    blocked_until: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +83,8 @@ enum AppError {
     NotFound(String),
     #[error("configuration error: {0}")]
     Config(String),
+    #[error("{0}")]
+    Conflict(String),
 }
 
 #[derive(Debug, Serialize)]
@@ -116,6 +125,35 @@ struct ListInvitesQuery {
     status: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
+    search: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RevokeAllRequest {
+    reason: Option<String>,
+    confirm: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtendRequest {
+    extend_hours: i64,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct InviteEventRecord {
+    id: i64,
+    invite_id: String,
+    event_type: String,
+    created_at: i64,
+    actor: Option<String>,
+    details: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct InviteDetailResponse {
+    invite: InviteRecord,
+    events: Vec<InviteEventRecord>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,8 +264,48 @@ fn build_app(config: Arc<Config>) -> Router {
         .route("/admin/invites/{invite_id}/revoke", post(revoke_invite))
         .route("/admin/invites/{invite_id}/expire", post(expire_invite))
         .route("/admin/invites/{invite_id}/rotate", post(rotate_invite))
+        .route("/admin/invites/{invite_id}/extend", post(extend_invite))
+        .route("/admin/invites/{invite_id}", get(get_invite))
+        .route(
+            "/admin/password-resets/{reset_id}/extend",
+            post(password_reset::extend_password_reset),
+        )
+        .route(
+            "/admin/password-resets/{reset_id}/rotate",
+            post(password_reset::rotate_password_reset),
+        )
+        .route(
+            "/admin/password-resets/{reset_id}",
+            get(password_reset::get_password_reset),
+        )
+        .route("/admin/export/invites", get(export_invites_csv))
+        .route("/admin/export/resets", get(export_resets_csv))
+        .route("/favicon.svg", get(favicon_svg))
+        .route(
+            "/admin/ui/invites/{invite_id}/extend",
+            post(admin::extend_invite),
+        )
+        .route(
+            "/admin/ui/invites/{invite_id}/detail",
+            get(admin::invite_detail),
+        )
+        .route(
+            "/admin/ui/resets/{reset_id}/extend",
+            post(admin::extend_reset),
+        )
+        .route(
+            "/admin/ui/resets/{reset_id}/rotate",
+            post(admin::rotate_reset),
+        )
+        .route(
+            "/admin/ui/resets/{reset_id}/detail",
+            get(admin::reset_detail),
+        )
         .layer(middleware::from_fn(security_headers))
-        .with_state(AppState { config })
+        .with_state(AppState {
+            config,
+            login: Arc::new(std::sync::Mutex::new(LoginLimiter::default())),
+        })
 }
 
 #[tokio::main]
@@ -385,6 +463,16 @@ fn init_database(path: &Path) -> Result<(), AppError> {
             last_failure_reason TEXT,
             last_failure_at INTEGER
         );
+
+        CREATE TABLE IF NOT EXISTS password_reset_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reset_id TEXT,
+            token_hash TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            actor TEXT,
+            details TEXT
+        );
         "#,
     )?;
 
@@ -417,6 +505,14 @@ fn migrate_invites_schema(conn: &Connection) -> Result<(), AppError> {
 
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_invites_invite_id ON invites(invite_id)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_invite_events_invite_id ON invite_events(invite_id)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_reset_events_reset_id ON password_reset_events(reset_id)",
         [],
     )?;
 
@@ -480,6 +576,34 @@ fn open_connection(path: &Path) -> Result<Connection, AppError> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
     Ok(conn)
+}
+
+pub(crate) fn like_pattern(query: &str) -> String {
+    let escaped = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+pub(crate) fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
+}
+
+pub(crate) fn csv_row(fields: &[String]) -> String {
+    let mut row = String::new();
+    for (index, field) in fields.iter().enumerate() {
+        if index > 0 {
+            row.push(',');
+        }
+        row.push_str(&csv_field(field));
+    }
+    row.push_str("\r\n");
+    row
 }
 
 fn now_ts() -> i64 {
@@ -616,6 +740,7 @@ fn html_document(title: &str, body: String, body_class: &str, include_copy_js: b
   <meta name="theme-color" content="#f7f9fa" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#101317" media="(prefers-color-scheme: dark)">
   <meta name="format-detection" content="telephone=no">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <title>{title}</title>
   <style>{css}</style>
   {copy_js}
@@ -1340,10 +1465,10 @@ fn onboarding_links(config: &Config) -> String {
     // "install an app". The browser row needs no install, so it says so.
     format!(
         r#"<ul class="platforms">
-  <li><span class="platform">iPhone, iPad</span><a href="https://apps.apple.com/us/app/element-x-secure-chat-call/id1631335820" target="_blank" rel="noreferrer">App Store</a></li>
-  <li><span class="platform">Android</span><a href="https://play.google.com/store/apps/details?id=io.element.android.x" target="_blank" rel="noreferrer">Google Play</a></li>
-  <li><span class="platform">Computer</span><a href="https://element.io/download" target="_blank" rel="noreferrer">Download</a></li>
-  <li><span class="platform">Browser</span><a href="{client_url}" target="_blank" rel="noreferrer">Open on this server</a></li>
+  <li><span class="platform">iPhone, iPad</span><a href="https://apps.apple.com/app/id1631335820" target="_blank" rel="noreferrer">Element X · App Store</a></li>
+  <li><span class="platform">Android</span><a href="https://play.google.com/store/apps/details?id=io.element.android.x" target="_blank" rel="noreferrer">Element X · Google Play</a></li>
+  <li><span class="platform">Computer</span><a href="https://element.io/download" target="_blank" rel="noreferrer">Element Desktop</a></li>
+  <li><span class="platform">Browser</span><a href="{client_url}" target="_blank" rel="noreferrer">Element Web on this server</a></li>
 </ul>"#,
         client_url = encode_minimal(&client_url),
     )
@@ -1378,6 +1503,15 @@ async fn health() -> &'static str {
 
 async fn favicon() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+async fn favicon_svg() -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "image/svg+xml")],
+        MATRIX_MARK,
+    )
+        .into_response()
 }
 
 async fn root_page(State(state): State<AppState>) -> Html<String> {
@@ -1626,10 +1760,16 @@ async fn create_invite(
 async fn revoke_all_password_resets(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<RevokeInviteRequest>,
+    Json(request): Json<password_reset::PasswordResetRevokeAllRequest>,
 ) -> Response {
     if !is_authorized(&headers, &state.config.admin_token) {
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if request.confirm.as_deref() != Some("revoke-all") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "revoke-all requires confirm: \"revoke-all\"",
+        );
     }
 
     match password_reset::revoke_all_password_resets_record(
@@ -1659,6 +1799,7 @@ async fn list_invites(
         query.status.as_deref(),
         query.limit.unwrap_or(100),
         query.offset.unwrap_or(0),
+        query.search.as_deref(),
     ) {
         Ok(records) => Json(records).into_response(),
         Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
@@ -1711,10 +1852,16 @@ async fn expire_invite(
 async fn revoke_all_invites(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<RevokeInviteRequest>,
+    Json(request): Json<RevokeAllRequest>,
 ) -> Response {
     if !is_authorized(&headers, &state.config.admin_token) {
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if request.confirm.as_deref() != Some("revoke-all") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "revoke-all requires confirm: \"revoke-all\"",
+        );
     }
 
     match revoke_all_invites_record(&state.config.database_path, request.reason.as_deref()) {
@@ -1744,6 +1891,326 @@ async fn rotate_invite(
         Err(AppError::Provisioning(message)) => json_error(StatusCode::CONFLICT, message),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
+}
+
+async fn get_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(invite_id): AxumPath<String>,
+) -> Response {
+    if !is_authorized(&headers, &state.config.admin_token) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match invite_detail(&state.config.database_path, &invite_id) {
+        Ok(detail) => Json(detail).into_response(),
+        Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn extend_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(invite_id): AxumPath<String>,
+    Json(request): Json<ExtendRequest>,
+) -> Response {
+    if !is_authorized(&headers, &state.config.admin_token) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !(1..=8760).contains(&request.extend_hours) {
+        return json_error(StatusCode::BAD_REQUEST, "extend_hours must be 1..=8760");
+    }
+    match extend_invite_record(
+        &state.config.database_path,
+        &invite_id,
+        request.extend_hours,
+        request.reason.as_deref(),
+    ) {
+        Ok(expires_at) => {
+            Json(json!({"status":"extended","expires_at":expires_at})).into_response()
+        }
+        Err(AppError::NotFound(message)) => json_error(StatusCode::NOT_FOUND, message),
+        Err(AppError::Conflict(message)) => json_error(StatusCode::CONFLICT, message),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+pub(crate) fn invite_detail(
+    database_path: &Path,
+    invite_id: &str,
+) -> Result<InviteDetailResponse, AppError> {
+    let conn = open_connection(database_path)?;
+    let invite = conn
+        .query_row(
+            r#"
+            SELECT invite_id, token_preview, created_at, expires_at, created_by, note, use_limit, use_count,
+                   revoked_at, claimed_at, claimed_until, claimed_by, redeemed_at, redeemed_by,
+                   last_failure_reason, last_failure_at
+            FROM invites
+            WHERE invite_id = ?1
+            "#,
+            params![invite_id],
+            |row| {
+                Ok(InviteRecord {
+                    invite_id: row.get(0)?,
+                    token_preview: row.get(1)?,
+                    created_at: row.get(2)?,
+                    expires_at: row.get(3)?,
+                    created_by: row.get(4)?,
+                    note: row.get(5)?,
+                    use_limit: row.get(6)?,
+                    use_count: row.get(7)?,
+                    revoked_at: row.get(8)?,
+                    claimed_at: row.get(9)?,
+                    claimed_until: row.get(10)?,
+                    claimed_by: row.get(11)?,
+                    redeemed_at: row.get(12)?,
+                    redeemed_by: row.get(13)?,
+                    last_failure_reason: row.get(14)?,
+                    last_failure_at: row.get(15)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Invite not found.".into()))?;
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, invite_id, event_type, created_at, actor, details
+        FROM invite_events
+        WHERE invite_id = ?1
+        ORDER BY id DESC
+        "#,
+    )?;
+    let events = stmt
+        .query_map(params![invite_id], |row| {
+            Ok(InviteEventRecord {
+                id: row.get(0)?,
+                invite_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                event_type: row.get(2)?,
+                created_at: row.get(3)?,
+                actor: row.get(4)?,
+                details: row.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(InviteDetailResponse { invite, events })
+}
+
+fn extend_invite_record(
+    database_path: &Path,
+    invite_id: &str,
+    extend_hours: i64,
+    reason: Option<&str>,
+) -> Result<i64, AppError> {
+    let now = now_ts();
+    let conn = open_connection(database_path)?;
+    let row = conn
+        .query_row(
+            r#"
+            SELECT token_hash, expires_at, use_limit, use_count, revoked_at
+            FROM invites
+            WHERE invite_id = ?1
+            "#,
+            params![invite_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Invite not found.".into()))?;
+    let (token_hash, expires_at, use_limit, use_count, revoked_at) = row;
+    if revoked_at.is_some() {
+        return Err(AppError::Conflict(
+            "Revoked invites cannot be extended.".into(),
+        ));
+    }
+    if expires_at <= now {
+        return Err(AppError::Conflict(
+            "Expired invites cannot be extended.".into(),
+        ));
+    }
+    if use_limit > 0 && use_count >= use_limit {
+        return Err(AppError::Conflict(
+            "Used invites cannot be extended.".into(),
+        ));
+    }
+    let new_expires_at = expires_at + extend_hours * 3600;
+    conn.execute(
+        "UPDATE invites SET expires_at = ?2 WHERE invite_id = ?1",
+        params![invite_id, new_expires_at],
+    )?;
+    let details = json!({"extend_hours": extend_hours, "reason": reason}).to_string();
+    record_event(
+        &conn,
+        invite_id,
+        &token_hash,
+        "extended",
+        Some("admin-api"),
+        Some(&details),
+    )?;
+    Ok(new_expires_at)
+}
+
+pub(crate) fn count_revocable_invites(database_path: &Path) -> Result<i64, AppError> {
+    let conn = open_connection(database_path)?;
+    let count = conn.query_row(
+        "SELECT COUNT(*) FROM invites WHERE revoked_at IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count)
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportQuery {
+    status: Option<String>,
+    search: Option<String>,
+}
+
+async fn export_invites_csv(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ExportQuery>,
+) -> Response {
+    if !admin::has_admin_session(&headers, &state.config) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let records = match list_invites_records(
+        &state.config.database_path,
+        query.status.as_deref(),
+        500,
+        0,
+        query.search.as_deref(),
+    ) {
+        Ok(records) => records,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let now = now_ts();
+    let mut csv = csv_row(&[
+        "invite_id".into(),
+        "status".into(),
+        "token_preview".into(),
+        "created_at".into(),
+        "expires_at".into(),
+        "created_by".into(),
+        "note".into(),
+        "use_limit".into(),
+        "use_count".into(),
+        "redeemed_by".into(),
+        "last_failure_reason".into(),
+    ]);
+    for record in records {
+        let status = if record.revoked_at.is_some() {
+            "revoked"
+        } else if record.expires_at <= now {
+            "expired"
+        } else if record.use_limit > 0 && record.use_count >= record.use_limit {
+            "used"
+        } else if record.claimed_at.is_some() {
+            "claimed"
+        } else {
+            "active"
+        };
+        csv.push_str(&csv_row(&[
+            record.invite_id,
+            status.into(),
+            record.token_preview,
+            record.created_at.to_string(),
+            record.expires_at.to_string(),
+            record.created_by,
+            record.note.unwrap_or_default(),
+            record.use_limit.to_string(),
+            record.use_count.to_string(),
+            record.redeemed_by.unwrap_or_default(),
+            record.last_failure_reason.unwrap_or_default(),
+        ]));
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"invites.csv\"",
+            ),
+        ],
+        csv,
+    )
+        .into_response()
+}
+
+async fn export_resets_csv(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ExportQuery>,
+) -> Response {
+    if !admin::has_admin_session(&headers, &state.config) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let records = match password_reset::list_password_resets_records(
+        &state.config.database_path,
+        query.status.as_deref(),
+        500,
+        0,
+        query.search.as_deref(),
+    ) {
+        Ok(records) => records,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let now = now_ts();
+    let mut csv = csv_row(&[
+        "reset_id".into(),
+        "status".into(),
+        "token_preview".into(),
+        "user_id".into(),
+        "created_at".into(),
+        "expires_at".into(),
+        "created_by".into(),
+        "note".into(),
+        "redeemed_by".into(),
+        "last_failure_reason".into(),
+    ]);
+    for record in records {
+        let status = if record.revoked_at.is_some() {
+            "revoked"
+        } else if record.redeemed_at.is_some() {
+            "redeemed"
+        } else if record.expires_at <= now {
+            "expired"
+        } else {
+            "active"
+        };
+        csv.push_str(&csv_row(&[
+            record.reset_id,
+            status.into(),
+            record.token_preview,
+            record.user_id,
+            record.created_at.to_string(),
+            record.expires_at.to_string(),
+            record.created_by,
+            record.note.unwrap_or_default(),
+            record.redeemed_by.unwrap_or_default(),
+            record.last_failure_reason.unwrap_or_default(),
+        ]));
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"resets.csv\"",
+            ),
+        ],
+        csv,
+    )
+        .into_response()
 }
 
 fn load_invite_status(database_path: &Path, token: &str) -> Result<Option<InviteRecord>, AppError> {
@@ -1852,11 +2319,12 @@ fn list_invites_records(
     status: Option<&str>,
     limit: i64,
     offset: i64,
+    search: Option<&str>,
 ) -> Result<Vec<InviteRecord>, AppError> {
     let now = now_ts();
     let limit = limit.clamp(1, 500);
     let offset = offset.max(0);
-    let filter = match status.unwrap_or("all") {
+    let mut filter = match status.unwrap_or("all") {
         "active" => format!(
             "WHERE revoked_at IS NULL AND expires_at > {now} AND (use_limit = 0 OR use_count < use_limit)"
         ),
@@ -1867,6 +2335,16 @@ fn list_invites_records(
         ),
         _ => String::new(),
     };
+    let mut bind: Vec<String> = Vec::new();
+    if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {
+        let clause = "(invite_id LIKE ?1 ESCAPE '\\' OR token_preview LIKE ?1 ESCAPE '\\' OR COALESCE(note, '') LIKE ?1 ESCAPE '\\' OR created_by LIKE ?1 ESCAPE '\\')";
+        if filter.is_empty() {
+            filter = format!("WHERE {clause}");
+        } else {
+            filter = format!("{filter} AND {clause}");
+        }
+        bind.push(like_pattern(search));
+    }
     let sql = format!(
         r#"
         SELECT invite_id, token_preview, created_at, expires_at, created_by, note, use_limit, use_count,
@@ -1881,7 +2359,7 @@ fn list_invites_records(
 
     let conn = open_connection(database_path)?;
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |row| {
         Ok(InviteRecord {
             invite_id: row.get(0)?,
             token_preview: row.get(1)?,
@@ -2865,7 +3343,7 @@ mod api_tests {
             "POST",
             "/admin/invites/revoke-all",
             Some("test-admin-token"),
-            &json!({"reason": "test"}),
+            &json!({"reason": "test", "confirm": "revoke-all"}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -2944,7 +3422,8 @@ mod api_tests {
         assert!(active_html.contains(active_id), "{active_html}");
         assert!(!active_html.contains(expired_id), "{active_html}");
         assert!(active_html.contains("filter-form"));
-        assert!(active_html.contains("Preview invite summary"));
+        assert!(active_html.contains("Preview invite states"));
+        assert!(active_html.contains("Export CSV"));
 
         let (status, _, expired_html) = raw(
             &app,
@@ -2999,11 +3478,21 @@ mod api_tests {
             "POST",
             "/admin/password-resets/revoke-all",
             Some("test-admin-token"),
-            &json!({"reason":"test"}),
+            &json!({"reason":"test","confirm":"revoke-all"}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["revoked_count"], 1);
+
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            "/admin/password-resets/revoke-all",
+            Some("test-admin-token"),
+            &json!({"reason":"test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -3074,7 +3563,7 @@ mod api_tests {
                 ("authorization", "Bearer test-admin-token"),
                 ("sec-fetch-site", "same-origin"),
             ],
-            "reason=test&confirm=yes",
+            "reason=test&confirm=revoke+all",
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -3119,5 +3608,274 @@ mod api_tests {
         assert!(second.contains("Page 2"), "{second}");
         assert!(second.contains("Previous"), "{second}");
         assert!(!second.contains(">Next<"), "{second}");
+    }
+    #[tokio::test]
+    async fn invite_search_extend_events_export_and_favicon() {
+        let (_dir, app) = app();
+        let (_, _, created) = call(
+            &app,
+            "POST",
+            "/admin/invites",
+            Some("test-admin-token"),
+            &json!({
+                "created_by": "api-test",
+                "note": "search needle",
+                "expires_in_hours": 24,
+                "use_limit": 2
+            }),
+        )
+        .await;
+        let id = created["invite_id"].as_str().expect("id");
+        let expires_before = created["expires_at"].as_i64().expect("expires");
+
+        let (status, _, list) = call(
+            &app,
+            "GET",
+            "/admin/invites?status=all&search=needle",
+            Some("test-admin-token"),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list.as_array().expect("array").len(), 1);
+        assert_eq!(list[0]["invite_id"], id);
+
+        let (_, _, empty) = call(
+            &app,
+            "GET",
+            "/admin/invites?status=all&search=no-such-note",
+            Some("test-admin-token"),
+            &json!({}),
+        )
+        .await;
+        assert!(empty.as_array().expect("array").is_empty());
+
+        let (status, _, extended) = call(
+            &app,
+            "POST",
+            &format!("/admin/invites/{id}/extend"),
+            Some("test-admin-token"),
+            &json!({"extend_hours": 2, "reason": "test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(extended["expires_at"], expires_before + 2 * 3600);
+
+        let (status, _, detail) = call(
+            &app,
+            "GET",
+            &format!("/admin/invites/{id}"),
+            Some("test-admin-token"),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["invite"]["invite_id"], id);
+        let events = detail["events"].as_array().expect("events");
+        assert!(events.iter().any(|event| event["event_type"] == "created"));
+        assert!(events.iter().any(|event| event["event_type"] == "extended"));
+
+        let (status, headers, csv) = raw(
+            &app,
+            "GET",
+            "/admin/export/invites?status=all&search=needle",
+            &[("authorization", "Bearer test-admin-token")],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers[header::CONTENT_TYPE]
+            .to_str()
+            .expect("type")
+            .starts_with("text/csv"));
+        assert!(csv.contains("invite_id,status"), "{csv}");
+        assert!(csv.contains("search needle") || csv.contains(id), "{csv}");
+
+        let request = Request::builder()
+            .uri("/favicon.svg")
+            .body(Body::empty())
+            .expect("favicon");
+        let favicon = app.clone().oneshot(request).await.expect("favicon");
+        assert_eq!(favicon.status(), StatusCode::OK);
+        assert_eq!(favicon.headers()[header::CONTENT_TYPE], "image/svg+xml");
+    }
+
+    #[tokio::test]
+    async fn reset_search_extend_rotate_events_and_export() {
+        let (_dir, app) = app();
+        let (_, _, created) = call(
+            &app,
+            "POST",
+            "/admin/password-resets",
+            Some("test-admin-token"),
+            &json!({
+                "created_by": "api-test",
+                "user_id": "@needle:example.com",
+                "expires_in_hours": 2
+            }),
+        )
+        .await;
+        let id = created["reset_id"].as_str().expect("id");
+        let expires_before = created["expires_at"].as_i64().expect("expires");
+
+        let (status, _, list) = call(
+            &app,
+            "GET",
+            "/admin/password-resets?status=all&search=needle",
+            Some("test-admin-token"),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list.as_array().expect("array").len(), 1);
+        assert_eq!(list[0]["reset_id"], id);
+
+        let (status, _, extended) = call(
+            &app,
+            "POST",
+            &format!("/admin/password-resets/{id}/extend"),
+            Some("test-admin-token"),
+            &json!({"extend_hours": 3}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(extended["expires_at"], expires_before + 3 * 3600);
+
+        let (status, _, rotated) = call(
+            &app,
+            "POST",
+            &format!("/admin/password-resets/{id}/rotate"),
+            Some("test-admin-token"),
+            &json!({"reason": "test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let new_token = token_from_url(rotated["reset_url"].as_str().expect("url"));
+        assert_ne!(
+            new_token,
+            token_from_url(created["reset_url"].as_str().expect("old"))
+        );
+
+        let (status, _, detail) = call(
+            &app,
+            "GET",
+            &format!("/admin/password-resets/{id}"),
+            Some("test-admin-token"),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let events = detail["events"].as_array().expect("events");
+        assert!(events.iter().any(|event| event["event_type"] == "created"));
+        assert!(events.iter().any(|event| event["event_type"] == "extended"));
+        assert!(events.iter().any(|event| event["event_type"] == "rotated"));
+
+        let (status, _, csv) = raw(
+            &app,
+            "GET",
+            "/admin/export/resets?status=all&search=needle",
+            &[("authorization", "Bearer test-admin-token")],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(csv.contains("reset_id,status"), "{csv}");
+        assert!(csv.contains("@needle:example.com"), "{csv}");
+
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            &format!("/admin/password-resets/{id}/expire"),
+            Some("test-admin-token"),
+            &json!({"reason": "test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            &format!("/admin/password-resets/{id}/rotate"),
+            Some("test-admin-token"),
+            &json!({"reason": "test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn admin_previews_cover_public_states() {
+        let (_dir, app) = app();
+        for (uri, expected) in [
+            ("/admin/preview/invite?state=expired", "Expired"),
+            ("/admin/preview/invite?state=revoked", "Invite cancelled"),
+            ("/admin/preview/invite?state=form", "Create your account"),
+            ("/admin/preview/reset?state=form", "Save new password"),
+            (
+                "/admin/preview/reset?state=revoked",
+                "cancelled by an administrator",
+            ),
+            ("/admin/preview/reset?state=redeemed", "Password changed"),
+        ] {
+            let (status, _, html) = raw(
+                &app,
+                "GET",
+                uri,
+                &[("authorization", "Bearer test-admin-token")],
+                "",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(html.contains(expected), "{uri} missing {expected}");
+            assert!(html.contains("Preview only"), "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_session_expiry_logout_and_login_rate_limit() {
+        let (dir, app) = app();
+        let config = config(dir.path());
+
+        let old_cookie =
+            admin::session_cookie_header(&config, now_ts() - admin::SESSION_TTL_SECONDS - 5);
+        let cookie_pair = old_cookie
+            .to_str()
+            .expect("cookie")
+            .split(';')
+            .next()
+            .expect("pair");
+        let (status, _, _) = raw(&app, "GET", "/admin", &[("cookie", cookie_pair)], "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        let (status, headers, _) = call_form(
+            &app,
+            "/admin/logout",
+            &[("sec-fetch-site", "same-origin")],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let clear = headers[header::SET_COOKIE].to_str().expect("clear cookie");
+        assert!(clear.contains("Max-Age=0"), "{clear}");
+
+        for attempt in 0..5 {
+            let (status, _, _) = call_form(
+                &app,
+                "/admin/login",
+                &[("sec-fetch-site", "same-origin")],
+                &format!("token=wrong-{attempt}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, headers, body) = call_form(
+            &app,
+            "/admin/login",
+            &[("sec-fetch-site", "same-origin")],
+            "token=test-admin-token",
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(headers.contains_key(header::RETRY_AFTER));
+        assert!(body.contains("Too many failed attempts"), "{body}");
     }
 }

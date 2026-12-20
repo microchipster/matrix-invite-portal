@@ -20,14 +20,17 @@ use sha2_hmac::Sha256;
 use subtle::ConstantTimeEq;
 
 use crate::{
-    copy, encode_minimal, html_error, is_authorized, list_invites_records, now_ts,
+    copy, count_revocable_invites, encode_minimal, html_error,
+    invite_detail as fetch_invite_detail, is_authorized, list_invites_records, now_ts,
     onboarding_summary, page_admin,
     password_reset::{self, CreatePasswordResetRequest, PasswordResetListRecord},
     rotate_invite_record, AppError, AppState, Config, CreateInviteRequest, InviteRecord,
 };
 
 const SESSION_COOKIE: &str = "portal_admin";
-const SESSION_TTL_SECONDS: i64 = 12 * 60 * 60;
+pub(crate) const SESSION_TTL_SECONDS: i64 = 12 * 60 * 60;
+const MAX_LOGIN_FAILURES: u32 = 5;
+const LOGIN_LOCKOUT_SECONDS: i64 = 300;
 const MAX_NOTE_CHARS: usize = 500;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -59,11 +62,24 @@ pub(crate) struct AdminActionForm {
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub(crate) struct AdminExtendForm {
+    extend_hours: Option<i64>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct AdminQuery {
     invite_status: Option<String>,
     reset_status: Option<String>,
     invite_page: Option<i64>,
     reset_page: Option<i64>,
+    invite_q: Option<String>,
+    reset_q: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct AdminPreviewQuery {
+    state: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -93,6 +109,8 @@ struct AdminView {
     reset_status: String,
     invite_page: i64,
     reset_page: i64,
+    invite_search: String,
+    reset_search: String,
 }
 
 impl AdminView {
@@ -102,6 +120,8 @@ impl AdminView {
             reset_status: clean_status(query.reset_status.as_deref(), RESET_STATUSES, "active"),
             invite_page: clean_page(query.invite_page),
             reset_page: clean_page(query.reset_page),
+            invite_search: clean_search(query.invite_q.as_deref()),
+            reset_search: clean_search(query.reset_q.as_deref()),
         }
     }
 
@@ -112,6 +132,32 @@ impl AdminView {
     fn reset_offset(&self) -> i64 {
         (self.reset_page - 1) * PAGE_SIZE
     }
+
+    fn invite_search(&self) -> Option<&str> {
+        (!self.invite_search.is_empty()).then_some(self.invite_search.as_str())
+    }
+
+    fn reset_search(&self) -> Option<&str> {
+        (!self.reset_search.is_empty()).then_some(self.reset_search.as_str())
+    }
+}
+
+fn clean_search(value: Option<&str>) -> String {
+    value
+        .map(|value| value.trim().chars().take(100).collect())
+        .unwrap_or_default()
+}
+
+fn url_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn clean_status(value: Option<&str>, allowed: &[(&str, &str)], default: &str) -> String {
@@ -145,11 +191,6 @@ fn sign_session(config: &Config, issued_at: i64) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-fn session_value(config: &Config) -> String {
-    let issued_at = now_ts();
-    format!("{issued_at}.{}", sign_session(config, issued_at))
-}
-
 fn session_is_valid(config: &Config, value: &str) -> bool {
     let Some((issued_at, signature)) = value.split_once('.') else {
         return false;
@@ -179,17 +220,21 @@ fn is_secure_cookie(config: &Config) -> bool {
         .is_some_and(|url| url.starts_with("https://"))
 }
 
-fn set_session_cookie(config: &Config) -> HeaderValue {
+pub(crate) fn session_cookie_header(config: &Config, issued_at: i64) -> HeaderValue {
     let secure = if is_secure_cookie(config) {
         "; Secure"
     } else {
         ""
     };
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE}={}; Path=/admin; Max-Age={SESSION_TTL_SECONDS}; HttpOnly; SameSite=Strict{secure}",
-        session_value(config)
+        "{SESSION_COOKIE}={issued_at}.{}; Path=/admin; Max-Age={SESSION_TTL_SECONDS}; HttpOnly; SameSite=Strict{secure}",
+        sign_session(config, issued_at)
     ))
     .expect("session cookie is valid ASCII")
+}
+
+fn set_session_cookie(config: &Config) -> HeaderValue {
+    session_cookie_header(config, now_ts())
 }
 
 fn clear_session_cookie(config: &Config) -> HeaderValue {
@@ -204,7 +249,7 @@ fn clear_session_cookie(config: &Config) -> HeaderValue {
     .expect("clear cookie is valid ASCII")
 }
 
-fn has_admin_session(headers: &HeaderMap, config: &Config) -> bool {
+pub(crate) fn has_admin_session(headers: &HeaderMap, config: &Config) -> bool {
     if is_authorized(headers, &config.admin_token) {
         return true;
     }
@@ -310,17 +355,53 @@ pub(crate) async fn login_submit(
         );
     }
 
+    let now = now_ts();
+    if let Ok(guard) = state.login.lock() {
+        if guard.blocked_until > now {
+            let retry_after = (guard.blocked_until - now).max(1);
+            let mut response = no_store(
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    page_admin(
+                        "Admin sign in",
+                        &login_html(
+                            &state.config,
+                            Some("Too many failed attempts. Wait a few minutes and try again."),
+                        ),
+                    ),
+                )
+                    .into_response(),
+            );
+            if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            return response;
+        }
+    }
+
     let supplied = form.token.trim();
     if supplied
         .as_bytes()
         .ct_eq(state.config.admin_token.as_bytes())
         .into()
     {
+        if let Ok(mut guard) = state.login.lock() {
+            guard.failures = 0;
+            guard.blocked_until = 0;
+        }
         let mut response = redirect("/admin");
         response
             .headers_mut()
             .insert(header::SET_COOKIE, set_session_cookie(&state.config));
         return response;
+    }
+
+    if let Ok(mut guard) = state.login.lock() {
+        guard.failures += 1;
+        if guard.failures >= MAX_LOGIN_FAILURES {
+            guard.failures = 0;
+            guard.blocked_until = now + LOGIN_LOCKOUT_SECONDS;
+        }
     }
 
     no_store(
@@ -429,15 +510,23 @@ fn invite_rows(records: &[InviteRecord], now: i64) -> String {
     for record in records {
         let status = invite_status(record, now);
         let active = status == "active" || status == "claimed";
+        let id = encode_minimal(&record.invite_id);
         let actions = if active {
             format!(
-                r#"<form class="inline-form" method="post" action="/admin/ui/invites/{id}/expire"><input type="hidden" name="reason" value="expired in admin UI"><button class="danger small" type="submit">Expire</button></form>
+                r#"<div class="row-actions">
+<a class="secondary small" href="/admin/ui/invites/{id}/detail">Details</a>
+<form class="inline-form" method="post" action="/admin/ui/invites/{id}/expire"><input type="hidden" name="reason" value="expired in admin UI"><button class="danger small" type="submit">Expire</button></form>
 <form class="inline-form" method="post" action="/admin/ui/invites/{id}/revoke"><input type="hidden" name="reason" value="revoked in admin UI"><button class="danger small" type="submit">Revoke</button></form>
-<form class="inline-form" method="post" action="/admin/ui/invites/{id}/rotate"><input type="hidden" name="reason" value="rotated in admin UI"><button class="secondary small" type="submit">New link</button></form>"#,
-                id = encode_minimal(&record.invite_id),
+<form class="inline-form" method="post" action="/admin/ui/invites/{id}/rotate"><input type="hidden" name="reason" value="rotated in admin UI"><button class="secondary small" type="submit">New link</button></form>
+<form class="inline-form extend-form" method="post" action="/admin/ui/invites/{id}/extend"><input type="number" name="extend_hours" min="1" max="8760" value="24" aria-label="Extend hours"><input type="hidden" name="reason" value="extended in admin UI"><button class="secondary small" type="submit">Extend</button></form>
+</div>"#,
+                id = id,
             )
         } else {
-            String::new()
+            format!(
+                r#"<div class="row-actions"><a class="secondary small" href="/admin/ui/invites/{id}/detail">Details</a></div>"#,
+                id = id,
+            )
         };
         let uses = if record.use_limit == 0 {
             format!("{} / unlimited", record.use_count)
@@ -464,12 +553,12 @@ fn invite_rows(records: &[InviteRecord], now: i64) -> String {
             r#"<tr>
   <td><code>{id}</code><div class="muted small">{preview}…</div>{failure}</td>
   <td>{status}</td>
-  <td>{uses}<div class="muted small">by {created_by}</div></td>
+  <td class="col-secondary">{uses}<div class="muted small">by {created_by}</div></td>
   <td>{expires}<div class="muted small">created {created}</div></td>
-  <td>{note}</td>
+  <td class="col-secondary">{note}</td>
   <td class="actions-cell">{actions}</td>
 </tr>"#,
-            id = encode_minimal(&record.invite_id),
+            id = id,
             preview = encode_minimal(&record.token_preview),
             failure = failure,
             status = badge(status),
@@ -488,7 +577,7 @@ fn invite_rows(records: &[InviteRecord], now: i64) -> String {
 
     format!(
         r#"<div class="table-wrap"><table>
-<thead><tr><th>Invite</th><th>Status</th><th>Uses</th><th>Expiry</th><th>Note</th><th>Actions</th></tr></thead>
+<thead><tr><th>Invite</th><th>Status</th><th class="col-secondary">Uses</th><th>Expiry</th><th class="col-secondary">Note</th><th>Actions</th></tr></thead>
 <tbody>{rows}</tbody></table></div>"#
     )
 }
@@ -498,14 +587,23 @@ fn reset_rows(records: &[PasswordResetListRecord], now: i64) -> String {
     for record in records {
         let status = reset_status(record, now);
         let active = status == "active";
+        let id = encode_minimal(&record.reset_id);
         let actions = if active {
             format!(
-                r#"<form class="inline-form" method="post" action="/admin/ui/resets/{id}/expire"><input type="hidden" name="reason" value="expired in admin UI"><button class="danger small" type="submit">Expire</button></form>
-<form class="inline-form" method="post" action="/admin/ui/resets/{id}/revoke"><input type="hidden" name="reason" value="revoked in admin UI"><button class="danger small" type="submit">Revoke</button></form>"#,
-                id = encode_minimal(&record.reset_id),
+                r#"<div class="row-actions">
+<a class="secondary small" href="/admin/ui/resets/{id}/detail">Details</a>
+<form class="inline-form" method="post" action="/admin/ui/resets/{id}/expire"><input type="hidden" name="reason" value="expired in admin UI"><button class="danger small" type="submit">Expire</button></form>
+<form class="inline-form" method="post" action="/admin/ui/resets/{id}/revoke"><input type="hidden" name="reason" value="revoked in admin UI"><button class="danger small" type="submit">Revoke</button></form>
+<form class="inline-form" method="post" action="/admin/ui/resets/{id}/rotate"><input type="hidden" name="reason" value="rotated in admin UI"><button class="secondary small" type="submit">New link</button></form>
+<form class="inline-form extend-form" method="post" action="/admin/ui/resets/{id}/extend"><input type="number" name="extend_hours" min="1" max="8760" value="24" aria-label="Extend hours"><input type="hidden" name="reason" value="extended in admin UI"><button class="secondary small" type="submit">Extend</button></form>
+</div>"#,
+                id = id,
             )
         } else {
-            String::new()
+            format!(
+                r#"<div class="row-actions"><a class="secondary small" href="/admin/ui/resets/{id}/detail">Details</a></div>"#,
+                id = id,
+            )
         };
         let note = record
             .note
@@ -527,12 +625,12 @@ fn reset_rows(records: &[PasswordResetListRecord], now: i64) -> String {
             r#"<tr>
   <td><code>{id}</code><div class="muted small">{preview}…</div>{failure}</td>
   <td>{status}</td>
-  <td><code>{user_id}</code><div class="muted small">by {created_by}</div></td>
+  <td class="col-secondary"><code>{user_id}</code><div class="muted small">by {created_by}</div></td>
   <td>{expires}<div class="muted small">created {created}</div></td>
-  <td>{note}</td>
+  <td class="col-secondary">{note}</td>
   <td class="actions-cell">{actions}</td>
 </tr>"#,
-            id = encode_minimal(&record.reset_id),
+            id = id,
             preview = encode_minimal(&record.token_preview),
             failure = failure,
             status = badge(status),
@@ -551,37 +649,49 @@ fn reset_rows(records: &[PasswordResetListRecord], now: i64) -> String {
 
     format!(
         r#"<div class="table-wrap"><table>
-<thead><tr><th>Reset</th><th>Status</th><th>User</th><th>Expiry</th><th>Note</th><th>Actions</th></tr></thead>
+<thead><tr><th>Reset</th><th>Status</th><th class="col-secondary">User</th><th>Expiry</th><th class="col-secondary">Note</th><th>Actions</th></tr></thead>
 <tbody>{rows}</tbody></table></div>"#
     )
 }
 
-fn pager(
-    anchor: &str,
-    invite_status: &str,
-    reset_status: &str,
-    invite_page: i64,
-    reset_page: i64,
-    more: bool,
-) -> String {
-    let (page, other_page) = if anchor == "invites" {
-        (invite_page, reset_page)
+fn admin_query_url(view: &AdminView, anchor: &str, invite_page: i64, reset_page: i64) -> String {
+    format!(
+        "/admin?invite_status={}&reset_status={}&invite_page={}&reset_page={}&invite_q={}&reset_q={}#{}",
+        url_encode(&view.invite_status),
+        url_encode(&view.reset_status),
+        invite_page,
+        reset_page,
+        url_encode(&view.invite_search),
+        url_encode(&view.reset_search),
+        anchor,
+    )
+}
+
+fn pager(anchor: &str, view: &AdminView, more: bool) -> String {
+    let page = if anchor == "invites" {
+        view.invite_page
     } else {
-        (reset_page, invite_page)
+        view.reset_page
     };
     let mut parts = Vec::new();
     if page > 1 {
+        let href = if anchor == "invites" {
+            admin_query_url(view, anchor, page - 1, view.reset_page)
+        } else {
+            admin_query_url(view, anchor, view.invite_page, page - 1)
+        };
         parts.push(format!(
-            r#"<a class="secondary small" href="/admin?invite_status={invite_status}&reset_status={reset_status}&invite_page={invite_page}&reset_page={reset_page}#{anchor}">Previous</a>"#,
-            invite_page = if anchor == "invites" { page - 1 } else { other_page },
-            reset_page = if anchor == "resets" { page - 1 } else { other_page },
+            r#"<a class="secondary small" href="{href}">Previous</a>"#
         ));
     }
     if more {
+        let href = if anchor == "invites" {
+            admin_query_url(view, anchor, page + 1, view.reset_page)
+        } else {
+            admin_query_url(view, anchor, view.invite_page, page + 1)
+        };
         parts.push(format!(
-            r#"<a class="secondary small" href="/admin?invite_status={invite_status}&reset_status={reset_status}&invite_page={invite_page}&reset_page={reset_page}#{anchor}">Next</a>"#,
-            invite_page = if anchor == "invites" { page + 1 } else { other_page },
-            reset_page = if anchor == "resets" { page + 1 } else { other_page },
+            r#"<a class="secondary small" href="{href}">Next</a>"#
         ));
     }
     if parts.is_empty() {
@@ -594,6 +704,7 @@ fn pager(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dashboard_html(
     config: &Config,
     invites: &[InviteRecord],
@@ -602,6 +713,8 @@ fn dashboard_html(
     view: &AdminView,
     invite_more: bool,
     reset_more: bool,
+    invite_revocable: i64,
+    reset_revocable: i64,
 ) -> String {
     let now = now_ts();
     let active_invites = invites
@@ -616,38 +729,40 @@ fn dashboard_html(
         r#"<form class="filter-form" method="get" action="/admin#invites">
   <label for="invite-status">Status</label>
   <select id="invite-status" name="invite_status">{}</select>
+  <label for="invite-q">Search</label>
+  <input id="invite-q" name="invite_q" value="{}" maxlength="100" placeholder="note, id, preview">
   <input type="hidden" name="reset_status" value="{}">
+  <input type="hidden" name="reset_q" value="{}">
   <button class="secondary small" type="submit">Filter</button>
-</form>"#,
+</form>
+<p class="small"><a href="/admin/export/invites?status={}&search={}">Export CSV</a></p>"#,
         status_options(&view.invite_status, INVITE_STATUSES),
+        encode_minimal(&view.invite_search),
         encode_minimal(&view.reset_status),
+        encode_minimal(&view.reset_search),
+        url_encode(&view.invite_status),
+        url_encode(&view.invite_search),
     );
     let reset_filter = format!(
         r#"<form class="filter-form" method="get" action="/admin#resets">
   <label for="reset-status">Status</label>
   <select id="reset-status" name="reset_status">{}</select>
+  <label for="reset-q">Search</label>
+  <input id="reset-q" name="reset_q" value="{}" maxlength="100" placeholder="user, note, id, preview">
   <input type="hidden" name="invite_status" value="{}">
+  <input type="hidden" name="invite_q" value="{}">
   <button class="secondary small" type="submit">Filter</button>
-</form>"#,
+</form>
+<p class="small"><a href="/admin/export/resets?status={}&search={}">Export CSV</a></p>"#,
         status_options(&view.reset_status, RESET_STATUSES),
+        encode_minimal(&view.reset_search),
         encode_minimal(&view.invite_status),
+        encode_minimal(&view.invite_search),
+        url_encode(&view.reset_status),
+        url_encode(&view.reset_search),
     );
-    let invite_pager = pager(
-        "invites",
-        &view.invite_status,
-        &view.reset_status,
-        view.invite_page,
-        view.reset_page,
-        invite_more,
-    );
-    let reset_pager = pager(
-        "resets",
-        &view.invite_status,
-        &view.reset_status,
-        view.invite_page,
-        view.reset_page,
-        reset_more,
-    );
+    let invite_pager = pager("invites", view, invite_more);
+    let reset_pager = pager("resets", view, reset_more);
     let notice = error
         .map(|message| {
             format!(
@@ -683,9 +798,11 @@ fn dashboard_html(
     {invite_pager}
     <details class="danger-zone">
       <summary>Revoke every invite</summary>
-      <form method="post" action="/admin/ui/invites/revoke-all">
+      <p class="muted small">This will revoke {invite_revocable} invite(s). Terminal.</p>
+      <form method="post" action="/admin/ui/invites/revoke-all" autocomplete="off">
         <input type="hidden" name="reason" value="revoked in admin UI">
-        <label><input type="checkbox" name="confirm" value="yes" required> I understand this is terminal.</label>
+        <label for="invite-confirm">Type <code>revoke all</code> to confirm</label>
+        <input id="invite-confirm" name="confirm" required autocapitalize="off" spellcheck="false" placeholder="revoke all">
         <button class="danger" type="submit">Revoke all invites</button>
       </form>
     </details>
@@ -713,16 +830,18 @@ fn dashboard_html(
     {reset_pager}
     <details class="danger-zone">
       <summary>Revoke every reset link</summary>
-      <form method="post" action="/admin/ui/resets/revoke-all">
+      <p class="muted small">This will revoke {reset_revocable} reset link(s). Terminal.</p>
+      <form method="post" action="/admin/ui/resets/revoke-all" autocomplete="off">
         <input type="hidden" name="reason" value="revoked in admin UI">
-        <label><input type="checkbox" name="confirm" value="yes" required> I understand this is terminal.</label>
+        <label for="reset-confirm">Type <code>revoke all</code> to confirm</label>
+        <input id="reset-confirm" name="confirm" required autocapitalize="off" spellcheck="false" placeholder="revoke all">
         <button class="danger" type="submit">Revoke all reset links</button>
       </form>
     </details>
     {}
   </section>
 </div>
-<p class="muted"><a href="/admin/preview/invite">Preview invite summary</a> · <a href="/admin/preview/reset">Preview reset summary</a></p>"#,
+<p class="muted"><a href="/admin/preview/invite">Preview invite states</a> · <a href="/admin/preview/reset">Preview reset states</a></p>"#,
         active_invites,
         invites.len(),
         config.default_invite_ttl_hours,
@@ -736,6 +855,8 @@ fn dashboard_html(
         reset_filter = reset_filter,
         invite_pager = invite_pager,
         reset_pager = reset_pager,
+        invite_revocable = invite_revocable,
+        reset_revocable = reset_revocable,
     )
 }
 
@@ -754,6 +875,7 @@ pub(crate) async fn dashboard(
         Some(&view.invite_status),
         PAGE_SIZE + 1,
         view.invite_offset(),
+        view.invite_search(),
     ) {
         Ok(records) => records,
         Err(err) => {
@@ -776,6 +898,7 @@ pub(crate) async fn dashboard(
         Some(&view.reset_status),
         PAGE_SIZE + 1,
         view.reset_offset(),
+        view.reset_search(),
     ) {
         Ok(records) => records,
         Err(err) => {
@@ -793,6 +916,10 @@ pub(crate) async fn dashboard(
     let reset_more = resets.len() as i64 > PAGE_SIZE;
     resets.truncate(PAGE_SIZE as usize);
 
+    let invite_revocable = count_revocable_invites(&state.config.database_path).unwrap_or(0);
+    let reset_revocable =
+        password_reset::count_revocable_password_resets(&state.config.database_path).unwrap_or(0);
+
     no_store(
         (
             StatusCode::OK,
@@ -806,6 +933,8 @@ pub(crate) async fn dashboard(
                     &view,
                     invite_more,
                     reset_more,
+                    invite_revocable,
+                    reset_revocable,
                 ),
             ),
         )
@@ -1396,7 +1525,7 @@ fn bulk_revoke_guard(
             copy::ERROR_CARD,
         )));
     }
-    if form.confirm.as_deref() != Some("yes") {
+    if form.confirm.as_deref() != Some("revoke all") {
         return Some(no_store(
             (
                 StatusCode::BAD_REQUEST,
@@ -1404,7 +1533,7 @@ fn bulk_revoke_guard(
                     "Confirm revocation",
                     &admin_error_html(
                         "Nothing revoked",
-                        "Tick the confirmation box before revoking every link.",
+                        "Type `revoke all` to confirm before revoking every link.",
                     ),
                 ),
             )
@@ -1421,43 +1550,513 @@ fn bulk_result_html(kind: &str, count: usize) -> String {
     )
 }
 
-pub(crate) async fn preview_invite(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !has_admin_session(&headers, &state.config) {
-        return redirect("/admin/login");
-    }
-    let preview = onboarding_summary(
-        &state.config,
-        "admin-preview-invite",
-        Some("preview-user"),
-        Some("preview-password"),
-        Some(now_ts()),
-    );
-    page_admin(
-        "Preview invite summary",
-        &format!(
-            r#"<div class="notice">Preview only. Values are fake and no account exists.</div>{preview}<p><a href="/admin">Back to admin</a></p>"#
-        ),
+fn preview_nav(base: &str, current: &str, states: &[(&str, &str)]) -> String {
+    let links: Vec<String> = states
+        .iter()
+        .map(|(value, label)| {
+            if *value == current {
+                format!(r#"<strong>{label}</strong>"#)
+            } else {
+                format!(r#"<a href="{base}?state={value}">{label}</a>"#)
+            }
+        })
+        .collect();
+    format!(
+        r#"<p class="small preview-nav">Preview: {}</p>"#,
+        links.join(" · ")
     )
-    .into_response()
 }
 
-pub(crate) async fn preview_reset(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub(crate) async fn preview_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminPreviewQuery>,
+) -> Response {
     if !has_admin_session(&headers, &state.config) {
         return redirect("/admin/login");
     }
-    let preview = password_reset::password_reset_summary_html(
-        &state.config,
-        "admin-preview-reset",
-        "@preview:example.com",
-        Some("preview-password"),
-        Some(now_ts()),
-        true,
+    let states = [
+        ("intro", "Intro"),
+        ("form", "Form"),
+        ("summary", "Summary"),
+        ("expired", "Expired"),
+        ("revoked", "Revoked"),
+        ("used", "Used"),
+    ];
+    let selected = clean_status(query.state.as_deref(), &states, "summary");
+    let sandbox = format!(
+        r#"<div class="notice">Preview only. Values are fake and no account exists.</div>{}"#,
+        preview_nav("/admin/preview/invite", &selected, &states)
     );
-    page_admin(
-        "Preview reset summary",
-        &format!(
-            r#"<div class="notice">Preview only. Values are fake and no password was changed.</div>{preview}<p><a href="/admin">Back to admin</a></p>"#
+    let body = match selected.as_str() {
+        "intro" => crate::onboarding_intro(&state.config, "admin-preview-invite"),
+        "form" => crate::invite_form_html(&state.config, "admin-preview-invite", ""),
+        "summary" => onboarding_summary(
+            &state.config,
+            "admin-preview-invite",
+            Some("preview-user"),
+            Some("preview-password"),
+            Some(now_ts()),
         ),
+        "expired" => format!(
+            r#"<div class="card"><h1>{}</h1><div class="notice error">{}</div><p>{}</p></div>"#,
+            copy::INVITE_PAGE_EXPIRED,
+            copy::NOTICE_INVITE_EXPIRED,
+            encode_minimal(&state.config.portal_failure_message),
+        ),
+        "revoked" => format!(
+            r#"<div class="card"><h1>{}</h1><div class="notice error">{}</div><p>{}</p></div>"#,
+            copy::INVITE_PAGE_CANCELLED,
+            copy::NOTICE_INVITE_CANCELLED,
+            encode_minimal(&state.config.portal_failure_message),
+        ),
+        _ => format!(
+            r#"<div class="notice info">{}</div>{}"#,
+            copy::NOTICE_INVITE_USED_SUMMARY,
+            onboarding_summary(
+                &state.config,
+                "admin-preview-invite",
+                Some("preview-user"),
+                Some("preview-password"),
+                Some(now_ts()),
+            ),
+        ),
+    };
+    no_store(
+        page_admin(
+            "Preview invite states",
+            &format!(r#"{sandbox}{body}<p><a href="/admin">Back to admin</a></p>"#),
+        )
+        .into_response(),
     )
-    .into_response()
+}
+
+pub(crate) async fn preview_reset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminPreviewQuery>,
+) -> Response {
+    if !has_admin_session(&headers, &state.config) {
+        return redirect("/admin/login");
+    }
+    let states = [
+        ("intro", "Intro"),
+        ("form", "Form"),
+        ("summary", "Summary"),
+        ("expired", "Expired"),
+        ("revoked", "Revoked"),
+        ("redeemed", "Redeemed"),
+    ];
+    let selected = clean_status(query.state.as_deref(), &states, "summary");
+    let sandbox = format!(
+        r#"<div class="notice">Preview only. Values are fake and no password was changed.</div>{}"#,
+        preview_nav("/admin/preview/reset", &selected, &states)
+    );
+    let body = match selected.as_str() {
+        "intro" => password_reset::password_reset_intro_html(
+            &state.config,
+            "admin-preview-reset",
+            "@preview:example.com",
+        ),
+        "form" => password_reset::password_reset_form_html(
+            &state.config,
+            "admin-preview-reset",
+            "@preview:example.com",
+            None,
+            true,
+        ),
+        "expired" => copy::RESET_EXPIRED_CARD.to_owned(),
+        "revoked" => copy::RESET_CANCELLED_CARD.to_owned(),
+        "redeemed" => password_reset::password_reset_summary_html(
+            &state.config,
+            "admin-preview-reset",
+            "@preview:example.com",
+            Some("preview-password"),
+            Some(now_ts()),
+            true,
+        ),
+        _ => password_reset::password_reset_summary_html(
+            &state.config,
+            "admin-preview-reset",
+            "@preview:example.com",
+            Some("preview-password"),
+            Some(now_ts()),
+            true,
+        ),
+    };
+    no_store(
+        page_admin(
+            "Preview reset states",
+            &format!(r#"{sandbox}{body}<p><a href="/admin">Back to admin</a></p>"#),
+        )
+        .into_response(),
+    )
+}
+
+pub(crate) async fn extend_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(invite_id): AxumPath<String>,
+    Form(form): Form<AdminExtendForm>,
+) -> Response {
+    if !has_admin_session(&headers, &state.config) {
+        return redirect("/admin/login");
+    }
+    if !post_is_same_origin(&headers) {
+        return no_store(html_error(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            copy::ERROR_CARD,
+        ));
+    }
+    let hours = form.extend_hours.unwrap_or(0);
+    if !(1..=8760).contains(&hours) {
+        return no_store(
+            (
+                StatusCode::BAD_REQUEST,
+                page_admin(
+                    "Extend invite",
+                    &admin_error_html("Invite not extended", "Extend hours must be 1..8760."),
+                ),
+            )
+                .into_response(),
+        );
+    }
+    match crate::extend_invite_record(
+        &state.config.database_path,
+        &invite_id,
+        hours,
+        form.reason.as_deref(),
+    ) {
+        Ok(_) => redirect("/admin"),
+        Err(AppError::NotFound(message)) => no_store(html_error(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            &admin_error_html("Not found", &message),
+        )),
+        Err(AppError::Conflict(message)) => no_store(
+            (
+                StatusCode::CONFLICT,
+                page_admin(
+                    "Extend invite",
+                    &admin_error_html("Invite not extended", &message),
+                ),
+            )
+                .into_response(),
+        ),
+        Err(err) => no_store(html_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            copy::ERROR_TITLE,
+            &admin_error_html("Invite not extended", &err.to_string()),
+        )),
+    }
+}
+
+pub(crate) async fn extend_reset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(reset_id): AxumPath<String>,
+    Form(form): Form<AdminExtendForm>,
+) -> Response {
+    if !has_admin_session(&headers, &state.config) {
+        return redirect("/admin/login");
+    }
+    if !post_is_same_origin(&headers) {
+        return no_store(html_error(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            copy::ERROR_CARD,
+        ));
+    }
+    let hours = form.extend_hours.unwrap_or(0);
+    if !(1..=8760).contains(&hours) {
+        return no_store(
+            (
+                StatusCode::BAD_REQUEST,
+                page_admin(
+                    "Extend reset",
+                    &admin_error_html("Reset not extended", "Extend hours must be 1..8760."),
+                ),
+            )
+                .into_response(),
+        );
+    }
+    match password_reset::extend_password_reset_record(
+        &state.config.database_path,
+        &reset_id,
+        hours,
+        form.reason.as_deref(),
+    ) {
+        Ok(_) => redirect("/admin"),
+        Err(AppError::NotFound(message)) => no_store(html_error(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            &admin_error_html("Not found", &message),
+        )),
+        Err(AppError::Conflict(message)) => no_store(
+            (
+                StatusCode::CONFLICT,
+                page_admin(
+                    "Extend reset",
+                    &admin_error_html("Reset not extended", &message),
+                ),
+            )
+                .into_response(),
+        ),
+        Err(err) => no_store(html_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            copy::ERROR_TITLE,
+            &admin_error_html("Reset not extended", &err.to_string()),
+        )),
+    }
+}
+
+pub(crate) async fn rotate_reset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(reset_id): AxumPath<String>,
+    Form(form): Form<AdminActionForm>,
+) -> Response {
+    if !has_admin_session(&headers, &state.config) {
+        return redirect("/admin/login");
+    }
+    if !post_is_same_origin(&headers) {
+        return no_store(html_error(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            copy::ERROR_CARD,
+        ));
+    }
+    match password_reset::rotate_password_reset_record(
+        &state.config,
+        &reset_id,
+        form.reason.as_deref(),
+    ) {
+        Ok(response) => no_store(
+            (
+                StatusCode::OK,
+                page_admin(
+                    "Reset link rotated",
+                    &result_html(
+                        "Reset link rotated",
+                        "New reset link",
+                        &response.reset_url,
+                        response.expires_at,
+                        &format!(
+                            "<dt>User</dt><dd>{}</dd>",
+                            encode_minimal(&response.user_id)
+                        ),
+                    ),
+                ),
+            )
+                .into_response(),
+        ),
+        Err(AppError::NotFound(message)) => no_store(html_error(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            &admin_error_html("Not found", &message),
+        )),
+        Err(AppError::Conflict(message)) => no_store(
+            (
+                StatusCode::CONFLICT,
+                page_admin(
+                    "Rotate reset",
+                    &admin_error_html("Reset not rotated", &message),
+                ),
+            )
+                .into_response(),
+        ),
+        Err(err) => no_store(html_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            copy::ERROR_TITLE,
+            &admin_error_html("Reset not rotated", &err.to_string()),
+        )),
+    }
+}
+
+pub(crate) async fn invite_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(invite_id): AxumPath<String>,
+) -> Response {
+    if !has_admin_session(&headers, &state.config) {
+        return redirect("/admin/login");
+    }
+    match fetch_invite_detail(&state.config.database_path, &invite_id) {
+        Ok(detail) => {
+            let now = now_ts();
+            let status = invite_status(&detail.invite, now);
+            let rows = vec![
+                ("Invite ID", detail.invite.invite_id.clone()),
+                ("Status", status.to_owned()),
+                ("Preview", format!("{}…", detail.invite.token_preview)),
+                ("Created", format_ts(detail.invite.created_at)),
+                ("Expires", format_ts(detail.invite.expires_at)),
+                ("Created by", detail.invite.created_by.clone()),
+                ("Note", detail.invite.note.clone().unwrap_or_default()),
+                (
+                    "Uses",
+                    if detail.invite.use_limit == 0 {
+                        format!("{} / unlimited", detail.invite.use_count)
+                    } else {
+                        format!("{} / {}", detail.invite.use_count, detail.invite.use_limit)
+                    },
+                ),
+                (
+                    "Redeemed by",
+                    detail.invite.redeemed_by.clone().unwrap_or_default(),
+                ),
+                (
+                    "Last failure",
+                    detail
+                        .invite
+                        .last_failure_reason
+                        .clone()
+                        .unwrap_or_default(),
+                ),
+            ];
+            let events: Vec<(String, String, String, String)> = detail
+                .events
+                .iter()
+                .map(|event| {
+                    (
+                        format_ts(event.created_at),
+                        event.event_type.clone(),
+                        event.actor.clone().unwrap_or_default(),
+                        event.details.clone().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            no_store(
+                page_admin(
+                    "Invite details",
+                    &detail_html("Invite details", &rows, &events, "/admin#invites"),
+                )
+                .into_response(),
+            )
+        }
+        Err(AppError::NotFound(message)) => no_store(html_error(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            &admin_error_html("Not found", &message),
+        )),
+        Err(err) => no_store(html_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            copy::ERROR_TITLE,
+            &admin_error_html("Invite details", &err.to_string()),
+        )),
+    }
+}
+
+pub(crate) async fn reset_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(reset_id): AxumPath<String>,
+) -> Response {
+    if !has_admin_session(&headers, &state.config) {
+        return redirect("/admin/login");
+    }
+    match password_reset::password_reset_detail(&state.config.database_path, &reset_id) {
+        Ok(detail) => {
+            let now = now_ts();
+            let status = reset_status(&detail.reset, now);
+            let rows = vec![
+                ("Reset ID", detail.reset.reset_id.clone()),
+                ("Status", status.to_owned()),
+                ("Preview", format!("{}…", detail.reset.token_preview)),
+                ("User", detail.reset.user_id.clone()),
+                ("Created", format_ts(detail.reset.created_at)),
+                ("Expires", format_ts(detail.reset.expires_at)),
+                ("Created by", detail.reset.created_by.clone()),
+                ("Note", detail.reset.note.clone().unwrap_or_default()),
+                (
+                    "Redeemed by",
+                    detail.reset.redeemed_by.clone().unwrap_or_default(),
+                ),
+                (
+                    "Last failure",
+                    detail.reset.last_failure_reason.clone().unwrap_or_default(),
+                ),
+            ];
+            let events: Vec<(String, String, String, String)> = detail
+                .events
+                .iter()
+                .map(|event| {
+                    (
+                        format_ts(event.created_at),
+                        event.event_type.clone(),
+                        event.actor.clone().unwrap_or_default(),
+                        event.details.clone().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            no_store(
+                page_admin(
+                    "Reset details",
+                    &detail_html("Reset details", &rows, &events, "/admin#resets"),
+                )
+                .into_response(),
+            )
+        }
+        Err(AppError::NotFound(message)) => no_store(html_error(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            &admin_error_html("Not found", &message),
+        )),
+        Err(err) => no_store(html_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            copy::ERROR_TITLE,
+            &admin_error_html("Reset details", &err.to_string()),
+        )),
+    }
+}
+
+fn detail_html(
+    title: &str,
+    rows: &[(&str, String)],
+    events: &[(String, String, String, String)],
+    back: &str,
+) -> String {
+    let mut kv = String::new();
+    for (label, value) in rows {
+        if value.is_empty() {
+            continue;
+        }
+        kv.push_str(&format!(
+            "<dt>{}</dt><dd>{}</dd>",
+            encode_minimal(label),
+            encode_minimal(value)
+        ));
+    }
+    let mut event_rows = String::new();
+    for (when, event_type, actor, details) in events {
+        event_rows.push_str(&format!(
+            r#"<tr><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>"#,
+            encode_minimal(when),
+            encode_minimal(event_type),
+            encode_minimal(actor),
+            encode_minimal(details),
+        ));
+    }
+    if event_rows.is_empty() {
+        event_rows.push_str(r#"<tr><td colspan="4" class="muted">No events recorded.</td></tr>"#);
+    }
+    format!(
+        r#"<div class="card">
+  <h1>{title}</h1>
+  <dl class="kv">{kv}</dl>
+  <p><a href="{back}">Back to admin</a></p>
+</div>
+<div class="card">
+  <h2>Events</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>When</th><th>Event</th><th>Actor</th><th>Details</th></tr></thead>
+    <tbody>{event_rows}</tbody>
+  </table></div>
+</div>"#,
+        title = encode_minimal(title),
+        kv = kv,
+        back = encode_minimal(back),
+        event_rows = event_rows,
+    )
 }

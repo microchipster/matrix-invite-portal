@@ -16,7 +16,7 @@ The playbook's `requirements.yml` installs this role from:
 
 ```yaml
 - src: git+https://github.com/microchipster/matrix-invite-portal.git
-  version: v0.2.8
+  version: v0.3.0
   name: matrix-invite-portal
 ```
 
@@ -31,10 +31,10 @@ ansible-galaxy role install git+https://github.com/microchipster/matrix-invite-p
 The role builds its Docker image from this repository by default.
 
 - `matrix_invite_portal_container_image_self_build: true`
-- `matrix_invite_portal_container_image_self_build_repo_version: v0.2.8`
+- `matrix_invite_portal_container_image_self_build_repo_version: v0.3.0`
 
 Pin both the Ansible role and the image build to the same tag or commit. The
-role default is intentionally `v0.2.8`, not `main`: a moving branch lets the
+role default is intentionally `v0.3.0`, not `main`: a moving branch lets the
 playbook and the image disagree, and Ansible cannot tell that a reinstall is
 needed.
 
@@ -83,6 +83,53 @@ Three steps, three words each, used identically everywhere:
 - Returning users recover the saved summary from tab-scoped `sessionStorage`.
   The summary script selects the block by `data-summary-token`. Credentials and
   draft state never use `window.name`.
+
+## Admin UI and API
+
+The admin UI at `/admin` and the JSON API expose the same operations:
+
+- status filters, search (ID, preview, note, creator, user), and 50-row paging
+- create, expire, revoke, rotate, and extend invites
+- create, expire, revoke, rotate, and extend password resets
+- detail pages and `GET /admin/invites/{id}` / `GET /admin/password-resets/{id}`
+  with full event history (reset events are stored too)
+- CSV export at `/admin/export/invites` and `/admin/export/resets`
+- admin-only previews of public states at `/admin/preview/invite` and
+  `/admin/preview/reset` (intro, form, summary, expired, revoked, used/redeemed)
+- global revoke requires typing `revoke all` in the UI and sending
+  `{"confirm":"revoke-all"}` through the API. The page shows the exact count
+  that will be revoked before confirmation.
+- failed admin logins are rate-limited (5 consecutive failures trigger a
+  5-minute lockout with `Retry-After`).
+
+Reset links now record events (`created`, `extended`, `rotated`, `expired`,
+`revoked`, `redeemed`, `failed`) in `password_reset_events`, matching invite
+events.
+
+The database path is `DATABASE_PATH` (default `invite-portal.sqlite3`). Back it
+up with SQLite's online backup while the service runs:
+
+```sh
+sqlite3 "$DATABASE_PATH" ".backup /path/to/invite-portal-backup.sqlite3"
+```
+
+Restore by stopping the service, replacing the file (keeping its ownership and
+permissions), and starting it again. Never edit tokens or revocations by hand
+unless recovering from a known operator mistake; if you do, keep a backup first.
+
+## Browser smoke test
+
+`scripts/browser-e2e.mjs` starts a temporary portal, drives headless Chromium
+over CDP, and checks light/dark themes, mobile overflow, icon clipping, saved
+summary restore, reset-intro redirect, and the admin dashboard. It uses only
+Node 22 built-ins and a local `chromium`:
+
+```sh
+cargo build
+node scripts/browser-e2e.mjs
+```
+
+It is intentionally not wired to CI.
 
 ## Colour scheme
 
